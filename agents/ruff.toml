@@ -1,0 +1,10 @@
+extend = "../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"agents".msg = "agents coordinate only through Meko (I-6)"
+"mcp".msg = "use adapters.meko.store"
+"openai".msg = "only adapters/llm/"
+"google.genai".msg = "only adapters/llm/"
+"mem0".msg = "banned"
+"sqlite3".msg = "banned"
+"random.choice".msg = "pass a seeded random.Random (I-12)"

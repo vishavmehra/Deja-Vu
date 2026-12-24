@@ -1,0 +1,79 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deja-vu"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy==2.5.5",
+  "scikit-learn==1.10.0",
+  "sentence-transformers==6.3.0",
+  "torch==2.16.0+cpu",
+  "joblib==1.6.0",
+  "indic-transliteration==2.3.117",
+  "fastapi==0.168.4",
+  "uvicorn==0.58.0",
+  "pydantic==2.14.4",
+  "httpx==0.29.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.2.0",
+  "ruff==0.17.8",
+]
+
+[tool.setuptools.packages.find]
+include = [
+  "core*",
+  "tagger*",
+  "adapters*",
+  "agents*",
+  "agents_support*",
+  "orchestrate*",
+  "sim*",
+  "bench*",
+  "api*",
+  "tools*",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"   # stops "from . import verifier" slipping past
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"mem0".msg = "banned: Meko is the memory"
+"cognee".msg = "banned: Meko is the memory"
+"haystack".msg = "banned: retrieval goes through Meko"
+"langchain".msg = "banned"
+"llama_index".msg = "banned"
+"chromadb".msg = "banned"
+"faiss".msg = "banned"
+"supabase".msg = "banned"
+"sqlite3".msg = "banned as a store"
+"mcp".msg = "only adapters/meko/client.py"
+"openai".msg = "only adapters/llm/"
+"google.genai".msg = "only adapters/llm/"
+"random.choice".msg = "pass a seeded random.Random (I-12)"
+"random.random".msg = "pass a seeded random.Random (I-12)"
+"random.shuffle".msg = "pass a seeded random.Random (I-12)"
+"random.sample".msg = "pass a seeded random.Random (I-12)"
+
+[tool.ruff.lint.per-file-ignores]
+"adapters/meko/client.py" = ["TID251"]
+"adapters/llm/*.py" = ["TID251"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers -m \"not integration\""
+markers = [
+  "integration: calls live Meko; needs a key; opt-in",
+]

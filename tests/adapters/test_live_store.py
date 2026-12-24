@@ -1,0 +1,337 @@
+"""LiveStore against an in-memory imitation of the DOCUMENTED Meko replies. No network.
+
+It proves our batching and folding, not Meko's behaviour.
+"""
+
+import base64
+import hashlib
+import json
+import threading
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from adapters.meko.client import MekoClient, MekoError
+from adapters.meko.records import BenchmarkRow, EdgeRow, Family, GraphVersionRow, StartRow
+from adapters.meko.store import LiveStore
+from core.types import Assignment, Entity, Observation, Session, Turn
+
+
+class Server:
+    def __init__(self):
+        self.memories = []  # (pack, id, text)
+        self.conversations = {}  # (pack, session key) -> dict
+        self.artifacts = {}
+        self.promoted = []
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        if body["method"] != "tools/call":
+            if body["method"] == "initialize":
+                return httpx.Response(200, json={"id": body["id"], "result": {}})
+            return httpx.Response(202)
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        data = getattr(self, name)(**args)
+        result = {"content": [{"type": "text", "text": json.dumps(data)}]}
+        return httpx.Response(200, json={"id": body["id"], "result": result})
+
+    def conversation_create(self, session_id, title, agent_id, datapack_id):
+        row = self.conversations.setdefault(
+            (datapack_id, session_id),
+            {"id": f"c{len(self.conversations)}", "title": title, "agent_id": agent_id,
+             "messages": {}},
+        )  # fmt: skip
+        return {"id": row["id"]}
+
+    def conversation_add_message(self, conversation_id, seed, **args):
+        row = next(c for c in self.conversations.values() if c["id"] == conversation_id)
+        row["messages"].setdefault(seed, args)
+        return {"status": "accepted"}
+
+    def conversation_list(self, datapack_id, limit, offset):
+        rows = [c for (pack, _), c in self.conversations.items() if pack == datapack_id]
+        return {"conversations": rows[::-1][offset : offset + limit], "has_more": False}
+
+    def conversation_get(self, conversation_id, **args):
+        row = next(c for c in self.conversations.values() if c["id"] == conversation_id)
+        return {"messages": list(row["messages"].values())}
+
+    def memory_add(self, text, datapack_id, **args):
+        memory_id = f"m{len(self.memories)}"
+        self.memories.append((datapack_id, memory_id, text))
+        return {"results": [{"id": memory_id, "memory": text}]}
+
+    def memory_get_all(self, datapack_id, page, page_size, **args):
+        rows = [{"id": i, "data": t} for p, i, t in self.memories if p == datapack_id]
+        rows.reverse()  # order is not documented, so the store must not rely on it
+        pages = max(1, -(-len(rows) // page_size))
+        return {"memories": rows[(page - 1) * page_size : page * page_size], "total_pages": pages}
+
+    def memory_promote(self, memory_ids, **args):
+        self.promoted += memory_ids
+        return {"inserted_ids": memory_ids, "not_found_ids": []}
+
+    def context_search(self, datapack_id, **args):
+        rows = [(i, t) for p, i, t in self.memories if p == datapack_id]
+        private = [{"id": i, "memory": t, "score": 0.5} for i, t in rows if i not in self.promoted]
+        shared = [
+            {"id": f"k{i}", "chunk_text": t, "distance": 0.2,
+             "metadata_filters": {"source": "memory", "memory_id": i}}
+            for i, t in rows if i in self.promoted
+        ]  # fmt: skip
+        return {"results": {"memory": private, "knowledge_base": shared}, "match_quality": "mid"}
+
+    def artifact_put(self, content_base64, **args):
+        digest = hashlib.sha256(base64.b64decode(content_base64)).hexdigest()
+        self.artifacts[digest] = content_base64
+        return {"content_hash": digest}
+
+    def artifact_get(self, content_hash, **args):
+        if content_hash not in self.artifacts:
+            return {"error": "not_found"}
+        return {"content_base64": self.artifacts[content_hash]}
+
+
+@pytest.fixture
+def server(monkeypatch):
+    monkeypatch.setenv("MEKO_API_KEY", "mko_tkn_test")
+    for name in ("OPS", "INTEL", "FAM_X"):
+        monkeypatch.setenv(f"MEKO_DATAPACK_{name}", f"pack-{name.lower()}")
+    for name in ("FAM_DIGITAL_ARREST", "FAM_INVESTMENT"):
+        monkeypatch.delenv(f"MEKO_DATAPACK_{name}", raising=False)
+    return Server()
+
+
+def make(server):
+    return LiveStore(MekoClient(httpx.MockTransport(server), sleep=lambda _: None))
+
+
+def session(sid="s1"):
+    turns = [Turn("scammer", "pay now", "en", {})]
+    return Session(
+        1, sid, "fam_x", "decoy_01", "rc_comply", 0.5, turns,
+        "timeout", "simulated", "scam_1", "a1",
+    )  # fmt: skip
+
+
+def obs(oid="o1"):
+    payload = {"from": "mv_isolate", "to": "mv_payment"}
+    return Observation(1, oid, "fam_x", "transition", payload, "decoy_01", "s1", "private")
+
+
+def assignment(aid):
+    return Assignment(1, aid, "decoy_01", "fam_x", "mv_isolate", "rc_refuse", 0.3, "gap")
+
+
+def test_tables_batch_on_flush_and_reload(server):
+    store = make(server)
+    delta = EdgeRow("fam_x", "mv_isolate", "mv_payment", "rc_comply", count=2, weighted_count=4.0)
+    family = Family("fam_x", "X", "impersonation", "2026-12-24T00:00:00Z")
+    with store:
+        store.upsert_family(family, "cartographer")
+        for key in ("s1", "s1", "s2"):
+            store.upsert_edge(delta, key, "cartographer")
+        store.upsert_start(StartRow("fam_x", "mv_authority", 1), "s1", "cartographer")
+        for aid in ("z", "a", "m"):
+            store.create_assignment(assignment(aid), "strategist")
+        for version in (2, 1):
+            store.add_graph_version(GraphVersionRow("fam_x", version, "t", "h"), "librarian")
+        assert store.take_assignment("a", "s1", "decoy_01")
+        assert not store.take_assignment("a", "s2", "decoy_01")
+        store.put_entity(Entity(1, "e1", "upi", "h", "t", ["s1"], "single"), "tracer")
+        store.add_entity_session("e1", "s2", "tracer")
+        store.add_benchmark_row(
+            BenchmarkRow(
+                run_id="r", seed=7, condition="c", metric="m", value=1.0, n=1,
+                ci_low=0, ci_high=1, source="simulated",
+            ),
+            "bench",
+        )  # fmt: skip
+        assert server.memories == []  # nothing is sent before flush
+    # one memory per (pack, table): family, edge, start, assignment, graph, entity x2, bench
+    assert len(server.memories) == 8
+
+    fresh = make(server)
+    assert fresh.list_families() == [family]
+    (edge,) = fresh.list_edges("fam_x")
+    assert (edge.count, edge.weighted_count) == (4, 8.0)
+    assert fresh.list_starts()[0].count == 1
+    assert [a.assign_id for a in fresh.list_assignments()] == ["z", "a", "m"]
+    assert [a.assign_id for a in fresh.list_open_assignments("decoy_01")] == ["z", "m"]
+    assert [v.version for v in fresh.list_graph_versions("fam_x")] == [1, 2]
+    assert fresh.list_entities()[0].sessions == ["s1", "s2"]
+    assert len(fresh.list_benchmark_rows("simulated")) == 1
+    fresh.upsert_edge(delta, "s1", "cartographer")  # already counted: nothing to flush
+    fresh.flush()
+    assert len(server.memories) == 8
+    assert "context_search" not in fresh.call_counts()
+    assert fresh.call_counts()["memory_get_all"] == 3
+
+
+def test_conversations_one_turn_each_moves_and_markers(server):
+    store = make(server)
+    store.save_conversation(session(), "decoy_01")
+    store.save_conversation(replace(session(), decoy_id="other"), "decoy_01")
+    store.save_conversation(session("s2"), "decoy_01")
+    assert store.call_counts()["conversation_add_message"] == 2
+    store.set_turn_moves("s1", [{"mv_payment": 0.9}], "cartographer")
+    store.set_turn_moves("s1", [{}], "cartographer")
+    store.set_marker("s1", "tagged", "cartographer")
+    with pytest.raises(KeyError):
+        store.set_marker("nope", "tagged", "cartographer")
+    store.flush()
+    assert json.loads(server.memories[-1][2])["dv_table"] == "marker"  # markers go last
+    assert "pay now" not in "".join(text for _, _, text in server.memories)
+
+    fresh = make(server)
+    assert [s.session_id for s in fresh.list_conversations("fam_x")] == ["s1", "s2"]
+    assert fresh.get_conversation("s1").turns[0].moves == {"mv_payment": 0.9}
+    assert fresh.get_conversation("s1").decoy_id == "decoy_01"
+    assert [s.session_id for s in fresh.list_conversations(missing_marker="tagged")] == ["s2"]
+    assert fresh.get_conversation("nope") is None
+    with pytest.raises(ValueError):
+        fresh.save_conversation(replace(session("s9"), schema_version=99), "decoy_01")
+
+
+def test_promotion_privacy_and_search(server):
+    store = make(server)
+    store.add_private(obs(), "decoy_01")
+    store.add_private(obs(), "decoy_01")
+    assert len(server.memories) == 1
+    store.add_private(obs("o2"), "decoy_02")
+    store.quarantine(["o2"], "verifier")
+    assert [h.ref_id for h in store.search("mv_payment", agent_id="decoy_01")] == ["o1"]
+    assert store.search("mv_payment", agent_id="decoy_02") == []
+    assert store.promote(["o1", "o1"], "verifier") == ["o1:shared"]
+    assert store.promote(["o1"], "verifier") == ["o1:shared"]
+    assert store.promote(["o2"], "verifier") == []
+    assert server.promoted == ["m0"]
+    store.flush()
+
+    fresh = make(server)
+    assert [o.status for o in fresh.list_observations()] == ["quarantined", "shared"]
+    assert len(fresh.list_observations(include_superseded=True)) == 4
+    (hit,) = fresh.search("mv_payment", agent_id="decoy_03")
+    assert (hit.ref_id, hit.family_id, hit.kind) == ("o1:shared", "fam_x", "observation")
+    assert fresh.quarantine(["o1"], "verifier") == ["o1:quarantined"]
+    fresh.flush()
+
+
+def test_traces_read_locally_newest_first_one_turn_per_flush(server):
+    store = make(server)
+    with pytest.raises(ValueError):
+        store.write_trace("c0", "checker", {"evidence": [{"Raw": "hi"}]})
+    with store:
+        store.write_trace("checker:1", "checker", {"state": "match"})
+        store.write_trace("checker:1", "checker", {"state": "no_match"})
+        store.write_trace("checker:2", "checker", {"state": "no_match"})
+    assert store.call_counts()["conversation_add_message"] == 1
+
+    fresh = make(server)
+    assert fresh.read_trace("checker:1").payload == {"state": "match"}
+    before = fresh.call_counts()
+    assert fresh.read_trace("verifier:promote:o9") is None
+    assert [t.trace_id for t in fresh.list_traces("checker:")] == ["checker:2", "checker:1"]
+    assert len(fresh.list_traces(limit=1)) == 1
+    assert fresh.call_counts() == before  # no call per read
+
+
+def test_artifacts(server):
+    store = make(server)
+    digest = store.put_artifact(b"v1", "playbook.json", "librarian")
+    assert store.put_artifact(b"v1", "playbook.json", "librarian") == digest
+    assert store.call_counts()["artifact_put"] == 1
+    assert make(server).get_artifact(digest) == b"v1"
+    with pytest.raises(KeyError):
+        store.get_artifact("unknown")
+    with pytest.raises(ValueError):
+        store.put_artifact(b"x" * (5 * 1024 * 1024 + 1), "big", "librarian")
+    with pytest.raises(ValueError):
+        store.upload_knowledge(b"x" * (5 * 1024 * 1024 + 1), "big.txt", "setup")
+
+
+def test_large_batches_are_split(server):
+    store = make(server)
+    for i in range(200):
+        store.create_assignment(assignment(f"a{i}"), "strategist")
+    store.flush()
+    assert 1 < len(server.memories) < 10
+    assert [a.assign_id for a in make(server).list_assignments()] == [f"a{i}" for i in range(200)]
+
+
+def test_rows_written_during_a_flush_are_kept_and_not_blocked(server):
+    store = make(server)
+    store.write_trace("checker:1", "checker", {"state": "match"})
+    plain = server.memory_add
+    finished = []
+
+    def memory_add(**args):
+        if not finished:  # another request writes while this upload is in flight
+            other = threading.Thread(
+                target=store.write_trace, args=("checker:2", "checker", {"state": "match"})
+            )
+            other.start()
+            other.join(timeout=5)
+            finished.append(not other.is_alive())
+        return plain(**args)
+
+    server.memory_add = memory_add
+    store.flush()
+    assert finished == [True]
+    store.flush()
+    assert [t.trace_id for t in make(server).list_traces()] == ["checker:2", "checker:1"]
+
+
+def test_failed_flush_keeps_the_rows(server):
+    store = make(server)
+    store.create_assignment(assignment("a"), "strategist")
+    plain = server.memory_add
+    server.memory_add = lambda **args: {"error": "boom"}
+    with pytest.raises(MekoError):
+        store.flush()
+    server.memory_add = plain
+    store.flush()
+    assert [a.assign_id for a in make(server).list_assignments()] == ["a"]
+
+
+def test_search_timeout_raises_and_warm_store_reads_stay_local(server):
+    store = make(server)
+    store.warm()
+    before = store.call_counts()
+    store.list_families()
+    store.list_edges("fam_x")
+    store.write_trace("checker:1", "checker", {"state": "no_match"})
+    assert store.call_counts() == before
+
+    def slow(**args):
+        raise httpx.ReadTimeout("slow")
+
+    server.context_search = slow
+    with pytest.raises(MekoError) as raised:
+        store.search("mv_payment")
+    assert raised.value.code == "timeout"
+    assert store.call_counts()["context_search"] == 1
+    store.flush()
+
+
+def test_genuine_contact_families_use_the_negatives_pack(server, monkeypatch):
+    family = Family("neg_bank_fraud_desk", "Bank desk", "genuine", "2026-12-25T00:00:00Z")
+    start = StartRow("neg_bank_fraud_desk", "mv_authority", 1)
+    monkeypatch.delenv("MEKO_DATAPACK_NEGATIVES", raising=False)
+    with pytest.raises(MekoError, match="MEKO_DATAPACK_NEGATIVES"):
+        make(server).upsert_family(family, "seeder")
+    monkeypatch.setenv("MEKO_DATAPACK_NEGATIVES", "pack-neg")
+    with make(server) as store:
+        store.upsert_family(family, "seeder")
+        store.upsert_start(start, "c1", "seeder")
+    assert {pack for pack, _, _ in server.memories} == {"pack-neg"}
+    fresh = make(server)  # the pack is read back on start-up
+    assert (fresh.list_families(), fresh.list_starts()) == ([family], [start])
+
+
+def test_first_save_wins_in_a_new_process(server):
+    make(server).save_conversation(session(), "decoy_01")
+    later = make(server)
+    later.save_conversation(replace(session(), decoy_id="second"), "decoy_01")
+    assert later.get_conversation("s1") == session()

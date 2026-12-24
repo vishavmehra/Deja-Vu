@@ -1,0 +1,107 @@
+"""Librarian: versioned playbooks from shared memory (technical-doc sections 4 and 7.2).
+
+A family gets version n+1 only when its shared observations or shared edge counts differ
+from those in its latest playbook. Uncorroborated (private) counts never enter a playbook.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from typing import Any
+
+from adapters.meko.records import GraphVersionRow
+from adapters.meko.store import Store
+from core.script_model import Counts, from_rows, predict_next
+from core.taxonomy import MOVES
+from core.types import SCHEMA_VERSION, Observation
+
+AGENT_ID = "librarian"
+RULE = "shared observations or shared edge counts changed"
+
+
+def run(store: Store, *, now: str) -> dict[str, int]:
+    """Write new playbook versions. Returns {family_id: version written}."""
+    by_family: dict[str, list[Observation]] = {}
+    for obs in store.list_observations(status="shared"):
+        by_family.setdefault(obs.family_id, []).append(obs)
+    if not by_family:
+        return {}
+
+    edges = store.list_edges()
+    counts = from_rows(
+        [asdict(e) for e in edges],
+        [asdict(s) for s in store.list_starts()],
+        {f.family_id: f.scam_class for f in store.list_families()},
+    )
+    written: dict[str, int] = {}
+    for family, shared in sorted(by_family.items()):
+        rows = sorted(
+            (e.from_move, e.to_move, e.response_class, e.shared_count)
+            for e in edges
+            if e.family_id == family and e.shared_count > 0
+        )
+        state = {
+            "obs_ids": sorted(o.obs_id for o in shared),
+            "edges": [
+                {"from": a, "to": b, "response_class": rc, "shared_count": n}
+                for a, b, rc, n in rows
+            ],
+        }
+        versions = store.list_graph_versions(family)
+        if versions:
+            last = json.loads(store.get_artifact(versions[-1].artifact_hash))
+            if all(last[key] == value for key, value in state.items()):
+                continue
+        version = versions[-1].version + 1 if versions else 1
+        playbook = _playbook(store, counts, family, version, shared, state)
+        artifact_hash = store.put_artifact(
+            json.dumps(playbook, sort_keys=True).encode(),
+            f"playbook_{family}_v{version}.json",
+            AGENT_ID,
+        )
+        # Trace before the version row: a failed run then repeats and cannot lose the trace.
+        store.write_trace(
+            f"{AGENT_ID}:{family}:v{version}",
+            AGENT_ID,
+            {
+                "action": "playbook",
+                "rule": RULE,
+                "family_id": family,
+                "graph_version": version,
+                "obs_ids": state["obs_ids"],
+                "decoy_ids": sorted({o.decoy_id for o in shared}),
+                "artifact_hash": artifact_hash,
+            },
+        )
+        row = GraphVersionRow(family, version, now, artifact_hash)
+        store.add_graph_version(row, AGENT_ID)
+        written[family] = version
+    return written
+
+
+def _playbook(
+    store: Store,
+    counts: Counts,
+    family: str,
+    version: int,
+    shared: list[Observation],
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    seen = {move for edge in state["edges"] for move in (edge["from"], edge["to"])}
+    moves = [m for m in MOVES if m in seen]
+    session_ids = {o.session_id for o in shared}
+    conversations = [store.get_conversation(sid) for sid in sorted(session_ids)]
+    sources = {c.source for c in conversations if c is not None}
+    return {
+        **state,
+        "schema_version": SCHEMA_VERSION,
+        "family_id": family,
+        "version": version,
+        "moves": moves,
+        "next_moves": {m: predict_next(counts, family, m) for m in moves},
+        "sessions": len(session_ids),
+        "decoys": len({o.decoy_id for o in shared}),
+        # "mixed" is said out loud rather than passed off as either (I-8).
+        "source": sources.pop() if len(sources) == 1 else "mixed" if sources else "unknown",
+    }

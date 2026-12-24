@@ -1,0 +1,249 @@
+"""The live Meko store (technical-doc section 7). Not yet verified against a real account.
+
+Privacy (U-01): Meko's private memory is per ACCOUNT, not per agent. All our agents share one
+key, so Meko itself does not hide one decoy's private memory from another. The per-decoy
+privacy of this store is our own status filter (`search`), nothing stronger. Saved
+conversations are also readable by every member of a datapack.
+
+Writes to tables are buffered: call `flush()` at the end of each agent run (or use the store
+as a context manager). `close()`, also run at exit, flushes what is left.
+
+A server should call `warm()` at start-up: the first read otherwise loads all state inside a
+request, with the long learning-plane timeouts.
+
+Raw text goes to Meko only as the transcript of a decoy session (`save_conversation`) and
+inside artifacts the caller builds; never in memories, traces or table rows.
+"""
+
+from __future__ import annotations
+
+import atexit
+import copy
+import hashlib
+import json
+import logging
+import mimetypes
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, get_args
+
+from adapters.meko._fake_tables import checked
+from adapters.meko._live_memory import LiveMemory
+from adapters.meko._live_tables import dumps, locked
+from adapters.meko.client import MekoClient, MekoError
+from adapters.meko.records import Marker, TraceRecord
+from adapters.meko.store import Store
+from core.types import (
+    SCHEMA_VERSION,
+    Move,
+    Session,
+    check_schema_version,
+    from_dict,
+    to_dict,
+)
+
+log = logging.getLogger(__name__)
+
+MAX_FILE_BYTES = 5 * 1024 * 1024
+UPLOAD_TYPES = {"pdf", "txt", "text", "md", "json", "csv", "xml", "html", "htm"}
+SESSION_TITLE = "dv-session "
+
+
+def _has_banned_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            str(k).lower() in {"text", "raw"} or _has_banned_key(v) for k, v in value.items()
+        )
+    return isinstance(value, list | tuple) and any(_has_banned_key(v) for v in value)
+
+
+class LiveStore(LiveMemory, Store):
+    def __init__(self, client: MekoClient | None = None) -> None:
+        super().__init__(client)  # no network until the first operation
+        self._sessions: dict[str, tuple[int, Session]] = {}
+        self._sessions_loaded = False
+        self._artifacts: dict[str, bytes] = {}
+        atexit.register(self._close_at_exit)
+
+    def close(self) -> None:
+        if self._buffered():
+            self.flush()
+
+    def _close_at_exit(self) -> None:
+        try:
+            self.close()
+        except Exception as error:  # nothing can catch it at exit; say what was lost
+            log.error("%d unsaved rows lost: %s", self._buffered(), type(error).__name__)
+
+    def warm(self) -> None:
+        """Load table, observation and trace state now (long timeout, with retries)."""
+        self._load()
+
+    def call_counts(self) -> dict[str, int]:
+        return dict(self.client.calls)
+
+    # --- conversations ---
+    def save_conversation(self, session: Session, agent_id: str) -> None:
+        check_schema_version(session.schema_version)
+        self._load_sessions()  # an earlier process may have saved it: its copy wins
+        if session.session_id in self._sessions:
+            return
+        pack = self._pack(session.family_hint or "ops")
+        key = f"dv-sess-{session.session_id}"
+        seq = self._next_seq()
+        conversation = self.client.open_conversation(
+            pack, key, SESSION_TITLE + session.session_id, agent_id
+        )
+        # One turn for the whole session (turns are quota limited). The transcript sits in the
+        # reply side, because Meko extracts memories from the input side.
+        # VERIFY IN MEKO: size limit of one turn; nothing is extracted from the output side
+        body = dumps({"dv_session": SCHEMA_VERSION, "seq": seq, "session": to_dict(session)})
+        self.client.add_turn(
+            pack, conversation, agent_id, f"decoy session {session.session_id}", body, key
+        )
+        self._sessions[session.session_id] = (seq, checked(session))
+
+    def _load_sessions(self) -> None:
+        if self._sessions_loaded:
+            return
+        for pack in self._all_packs():
+            for row in self.client.conversations(pack):
+                if not str(row.get("title", "")).startswith(SESSION_TITLE):
+                    continue
+                conversation = row.get("id") or row["conversation_id"]
+                turns = self.client.turns(pack, conversation, row.get("agent_id"))
+                if not turns:
+                    continue  # created, but the turn was never saved
+                body = json.loads(turns[0]["output"])
+                check_schema_version(body["dv_session"])
+                session = from_dict(Session, body["session"])
+                self._sessions.setdefault(session.session_id, (body["seq"], session))
+        self._sessions_loaded = True
+
+    def get_conversation(self, session_id: str) -> Session | None:
+        if session_id not in self._sessions:
+            self._load_sessions()
+        if session_id not in self._sessions:
+            return None
+        self._load()
+        session = checked(self._sessions[session_id][1])
+        if session_id in self._moves:
+            moves = copy.deepcopy(self._moves[session_id])
+            turns = [replace(t, moves=m) for t, m in zip(session.turns, moves, strict=True)]
+            session = replace(session, turns=turns)
+        return session
+
+    def list_conversations(
+        self, family: str | None = None, missing_marker: Marker | None = None
+    ) -> list[Session]:
+        self._load_sessions()
+        self._load()
+        with self._lock:
+            ordered = sorted(self._sessions.items(), key=lambda item: item[1][0])
+        return [
+            self.get_conversation(sid)
+            for sid, (_, s) in ordered
+            if family in (None, s.family_hint)
+            and (missing_marker is None or missing_marker not in self._markers.get(sid, ()))
+        ]
+
+    def set_turn_moves(
+        self, session_id: str, moves: list[dict[Move, float]], agent_id: str
+    ) -> None:
+        session = self.get_conversation(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        if len(moves) != len(session.turns):
+            raise ValueError("set_turn_moves needs exactly one dict per turn")
+        self._write("moves", "ops", "moves", session_id, session_id, moves)
+
+    def set_marker(self, session_id: str, marker: Marker, agent_id: str) -> None:
+        if marker not in get_args(Marker):
+            raise ValueError(f"unknown marker {marker!r}")
+        if self.get_conversation(session_id) is None:
+            raise KeyError(session_id)
+        self._write("marker", "ops", "marker", [session_id, marker], session_id, marker)
+
+    def _do_moves(self, seq: int, session_id: str, moves: list) -> None:
+        self._moves.setdefault(session_id, moves)
+
+    def _do_marker(self, seq: int, session_id: str, marker: str) -> None:
+        self._markers.setdefault(session_id, set()).add(marker)
+
+    # --- artifacts and knowledge ---
+    def put_artifact(self, data: bytes, name: str, agent_id: str) -> str:
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError("artifacts are limited to 5 MB")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in self._artifacts:
+            return digest
+        # U-06: on the free tier an artifact expires 30 days after its LAST ACCESS. Re-put the
+        # playbooks before submission.
+        pack = self._pack("ops")
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        # VERIFY IN MEKO: content_hash is the SHA-256 of the bytes
+        stored = self.client.put_artifact(pack, self._anchor(pack), agent_id, name, data, mime)
+        self._artifacts[stored] = bytes(data)
+        return stored
+
+    def get_artifact(self, artifact_hash: str) -> bytes:
+        if artifact_hash not in self._artifacts:
+            pack = self._pack("ops")
+            self._artifacts[artifact_hash] = self.client.get_artifact(
+                pack, self._anchor(pack), artifact_hash
+            )
+        return self._artifacts[artifact_hash]
+
+    def upload_knowledge(self, path_or_bytes: str | Path | bytes, name: str, agent_id: str) -> str:
+        """Uploaded to every family datapack, so that a default search finds it."""
+        data = path_or_bytes
+        suffix = ""
+        if not isinstance(data, bytes):
+            suffix = Path(data).suffix
+            data = Path(data).read_bytes()
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError("knowledge files are limited to 5 MB")
+        if Path(name).suffix.lstrip(".").lower() not in UPLOAD_TYPES:
+            name += suffix if suffix.lstrip(".").lower() in UPLOAD_TYPES else ".txt"
+        digest = hashlib.sha256(data).hexdigest()
+        keys = [
+            self.client.upload_document(pack, self._anchor(pack), agent_id, name, data, digest)
+            for pack in self._family_packs()
+        ]
+        if not keys:
+            raise MekoError("no datapack to upload to", "no_datapack")
+        # VERIFY IN MEKO: the returned key versus the `document_id` that search reports
+        return keys[0]
+
+    # --- decision traces ---
+    def write_trace(self, trace_id: str, agent_id: str, payload: dict[str, Any]) -> None:
+        if _has_banned_key(payload):
+            raise ValueError("a trace never holds raw forwarded text (`text` / `raw` keys)")
+        stored = json.loads(json.dumps(payload))
+        self._write("trace", "ops", "trace", trace_id, trace_id, agent_id, stored, SCHEMA_VERSION)
+
+    def _do_trace(
+        self, seq: int, trace_id: str, agent_id: str, payload: dict, version: int
+    ) -> None:
+        self._traces[trace_id] = (seq, agent_id, payload, version)
+
+    @locked
+    def read_trace(self, trace_id: str) -> TraceRecord | None:
+        """Answered from our own folded records, never a call per read: the REST
+        decision-trace route needs Meko's message id and has no documented shape (U-07)."""
+        self._load()
+        found = self._traces.get(trace_id)
+        if found is None:
+            return None
+        _, agent_id, payload, version = found
+        check_schema_version(version)
+        return TraceRecord(trace_id, agent_id, copy.deepcopy(payload), version)
+
+    @locked
+    def list_traces(self, prefix: str | None = None, limit: int | None = None) -> list[TraceRecord]:
+        self._load()
+        ids = sorted(
+            (i for i in self._traces if i.startswith(prefix or "")),
+            key=lambda i: -self._traces[i][0],
+        )
+        return [self.read_trace(i) for i in ids[:limit]]

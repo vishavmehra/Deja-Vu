@@ -1,0 +1,18 @@
+extend = "../pyproject.toml"
+
+[lint.flake8-tidy-imports.banned-api]
+"adapters".msg = "core is pure (I-7)"
+"agents".msg = "core is pure (I-7)"
+"tagger".msg = "core is pure (I-7)"
+"sim".msg = "core is pure (I-7)"
+"bench".msg = "core is pure (I-7)"
+"api".msg = "core is pure (I-7)"
+"os".msg = "core reads no environment (I-7)"
+"time".msg = "core reads no clock (I-7)"
+"socket".msg = "core has no network (I-7)"
+"datetime.datetime.now".msg = "core reads no clock (I-7)"
+"httpx".msg = "core has no network (I-7)"
+"mcp".msg = "banned in core"
+"openai".msg = "banned in core (I-1)"
+"google.genai".msg = "banned in core (I-1)"
+"random.choice".msg = "pass a seeded random.Random (I-12)"

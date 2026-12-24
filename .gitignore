@@ -1,0 +1,55 @@
+# Déjà Vu — keep internal docs, scratch work and secrets off GitHub.
+# Only README.md and LICENSE may be committed as documentation.
+
+# Markdown: ignore all, allow README only
+*.md
+!README.md
+
+# Internal documentation pack and AI entry file
+docs/
+CLAUDE.md
+
+# Scratch work
+scratch/
+tmp/
+notes/
+*.scratch.*
+*.ipynb
+.ipynb_checkpoints/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Hidden simulator scripts (never read by build sessions, never published)
+sim/scripts/
+
+# Data and models (large; transcripts may hold personal data)
+data/
+models/
+*.pt
+*.onnx
+*.safetensors
+*.joblib
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Web
+node_modules/
+web/dist/
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Local agent tooling state (not project files)
+.claude/
+.remember/

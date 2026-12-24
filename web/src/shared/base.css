@@ -1,0 +1,29 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { font-size: 100%; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  font-family: system-ui, "Segoe UI", "Noto Sans", "Nirmala UI", "Noto Sans Devanagari", sans-serif;
+  line-height: 1.6;
+  background: var(--bg);
+  color: var(--ink);
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button {
+  cursor: pointer;
+  min-height: 2.75rem;
+  padding: 0.4rem 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--panel);
+}
+button:disabled { cursor: default; opacity: 0.6; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+a { color: var(--link); }
+.sample {
+  margin: 0;
+  padding: 0.5rem 1rem;
+  background: #ffd866;
+  color: #1c1500;
+  font-weight: 700;
+  text-align: center;
+}

@@ -1,0 +1,49 @@
+"""Every tunable number (mirrors docs/balance.md). All values initial, to be tuned."""
+
+# --- Tagging and gating (balance.md section 2) ---
+# >>> PROTECTED: owner-only. See docs/constraints.md §1
+TAG_MIN = 0.50  # a turn counts only if its top move probability exceeds this
+GATE_MATCH = 1.20  # minimum per-turn log-likelihood margin for match
+GATE_NEAR = 0.80  # lower edge of near_match (logged; replies as match)
+PREDICT_MIN = 0.10  # smallest probability for a next move to be named
+# <<< PROTECTED
+ECE_MAX = 0.10  # largest calibration error per move on the calibration split
+TAG_BILINGUAL_TOL = 0.10  # allowed gap between Devanagari and Roman forms
+
+# --- Script model and prediction (section 3) ---
+BACKOFF_K1 = 5  # response-class estimate leans on family
+BACKOFF_K2 = 10  # family leans on scam class
+BACKOFF_K3 = 20  # scam class leans on global
+GLOBAL_ALPHA = 1.0  # add-alpha smoothing of the global distribution
+CANDIDATE_TOP_N = 20  # search results used to pick candidate families
+PREDICT_TOP_K = 3  # number of next moves returned
+# Most lines the checker tags per forward; the rest join the last one. Without a cap a
+# 10,000-character message of one-letter lines holds the single CPU thread. 200 holds a long chat.
+CHECK_MAX_LINES = 200
+
+# --- Corroboration, influence and entities (section 4) ---
+CORROBORATION_MIN = 2  # independent decoys needed to promote
+MAX_INFLUENCE = 10  # promotions per scammer identity per day
+PROV_MIN_DECOYS = 2  # provisional tier: decoys that saw the entity
+PROV_MIN_NUMBERS = 2  # provisional tier: distinct scammer numbers
+PROV_WINDOW_HOURS = 6  # provisional tier: time window
+CONFIRM_MIN = 3  # confirmed tier: independent sightings (or a collect request to a decoy)
+
+# --- Exploration and experiments (section 5) ---
+THOMPSON_ALPHA0 = 1.0  # Beta prior "successes" per arm
+THOMPSON_BETA0 = 1.0  # Beta prior "failures" per arm
+PROPENSITY_SAMPLES = 200  # draws used to estimate the chance an arm is picked
+# Counts use self-normalised inverse-propensity weights (sum to the true number of
+# observations), with propensities floored here before dividing (section 7.4).
+PROPENSITY_FLOOR = 0.01
+DECOYS_PER_ROUND = 6  # parallel reactions per round
+SESSIONS_TARGET = 300  # demo and benchmark volume, in total
+BOOTSTRAP_SAMPLES = 1000  # resamples for confidence intervals
+CI_LEVEL = 0.95  # width of confidence intervals
+
+# --- Latency and retention (section 6) ---
+ACK_BUDGET_S = 2  # time to "Received. Checking."
+CHECK_BUDGET_S = 5  # end-to-end check, p95, text
+TAG_BUDGET_MS = 50  # tagger, per turn, CPU
+ALIGN_BUDGET_MS = 100  # alignment of 30 turns against 10 models
+RAW_RETENTION_HOURS = 24  # how long raw forwards are kept (P1)

@@ -1,0 +1,246 @@
+"""The thin HTTP API (technical-doc section 6.2): validate, call, return.
+
+`POST /check` is public. Every GET route needs the console key. The forwarded text is handed
+to the checker and nowhere else: never logged, stored or echoed by this layer.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from adapters.meko.store import MekoError, Store, get_store
+from agents import checker
+from agents.checker import check
+from api.deps import (
+    BodyLimit,
+    GlobalCap,
+    RateLimited,
+    rate_limit,
+    require_console_key,
+    store_of,
+)
+from api.schemas import DEFAULT_LANG, LANGS, CheckRequest, CheckResponse
+from core import replies
+from core.taxonomy import MOVES
+from core.types import to_dict
+
+PAGE_SIZE = 25
+
+log = logging.getLogger(__name__)
+_flush_lock = threading.Lock()  # the live store's flush is not safe to run twice at once
+public = APIRouter()
+console = APIRouter(dependencies=[Depends(require_console_key)])
+SharedStore = Annotated[Store, Depends(store_of)]
+
+
+@public.post("/check", response_model=CheckResponse, dependencies=[Depends(rate_limit)])
+def post_check(
+    body: CheckRequest, request: Request, background: BackgroundTasks, store: SharedStore
+) -> CheckResponse:
+    if not request.app.state.cap.take():  # before anything that touches the store
+        raise RateLimited(body.model_dump())
+    check_id = secrets.token_urlsafe(16)  # unguessable, so deliberately not seeded
+    try:
+        reply, check_id = check(
+            body.text,
+            body.lang,
+            store,
+            check_id=check_id,
+            money_moved=body.money_moved,
+            now=datetime.now(UTC).isoformat(),
+        )
+    except Exception as error:
+        # The type only: an exception message can quote the forwarded text.
+        log.warning("check %s failed: %s", check_id, type(error).__name__)
+        reply = replies.reply("no_match", None, [], body.lang, body.money_moved)
+    background.add_task(_save, store, check_id)  # runs after the reply has been sent
+    return CheckResponse(reply=reply, check_id=check_id)
+
+
+def _save(store: Store, check_id: str) -> None:
+    """Persist the check's trace. A failure costs the trace for now, never the reply."""
+    # Never wait: queued saves would fill the worker threads. Rows stay buffered for the next.
+    if not _flush_lock.acquire(blocking=False):
+        return
+    try:
+        store.flush()
+    except Exception as error:
+        log.warning("check %s not saved: %s", check_id, type(error).__name__)
+    finally:
+        _flush_lock.release()
+
+
+@console.get("/check/{check_id}/trace")
+def get_trace(check_id: str, store: SharedStore) -> dict[str, Any]:
+    explained = store.read_trace(f"auditor:explain:{check_id}")
+    if explained is not None:
+        # The verdict fields the trace view needs sit nested inside the explained trace.
+        nested = explained.payload.get("trace", {}).get("verdict", {})
+        return {**nested, **explained.payload}
+    record = store.read_trace(check_id)  # the checker's trace id is the check id
+    if record is None or "verdict" not in record.payload:
+        raise HTTPException(404)
+    payload = dict(record.payload)
+    verdict = payload.pop("verdict")
+    known = {o.obs_id: o for o in store.list_observations(include_superseded=True)}
+    memories = [to_dict(known[i]) for i in verdict["evidence_obs"] if i in known]
+    return {**payload, **verdict, "memories": memories}
+
+
+def _latest_missing_mass(store: Store) -> float | None:
+    """Last round of the newest shared-on run. The benchmark measures it over all families."""
+    # VERIFY IN MEKO: benchmark rows come back in the order they were written
+    rows = [
+        r
+        for r in store.list_benchmark_rows(source="simulated")
+        if r.condition == "shared_on" and r.metric.startswith("missing_mass@r")
+    ]
+    if not rows:
+        return None
+    run = [r for r in rows if r.run_id == rows[-1].run_id]
+    return max(run, key=lambda r: int(r.metric.rsplit("r", 1)[-1])).value
+
+
+@console.get("/families")
+def get_families(store: SharedStore) -> list[dict[str, Any]]:
+    missing = _latest_missing_mass(store)
+    return [
+        {
+            **to_dict(f),
+            "sessions": len(store.list_conversations(family=f.family_id)),
+            "missing_mass": missing,
+            "missing_mass_scope": "all_families",  # not this family's own figure
+        }
+        for f in store.list_families()
+    ]
+
+
+@console.get("/families/{family_id}/graph")
+def get_graph(family_id: str, store: SharedStore) -> dict[str, Any]:
+    if family_id not in {f.family_id for f in store.list_families()}:
+        raise HTTPException(404)
+    edges = store.list_edges(family_id)
+    versions = store.list_graph_versions(family_id)
+    seen = {move for e in edges for move in (e.from_move, e.to_move)}
+    return {
+        "family_id": family_id,
+        "graph_version": versions[-1].version if versions else 0,
+        "moves": [m for m in MOVES if m in seen],
+        "edges": [to_dict(e) for e in edges],
+    }
+
+
+@console.get("/memory")
+def get_memory(
+    store: SharedStore,
+    family: str | None = None,
+    status: Literal["private", "shared", "quarantined"] | None = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+) -> dict[str, Any]:
+    rows = store.list_observations(family=family, status=status)
+    start = (page - 1) * PAGE_SIZE
+    return {
+        "items": [to_dict(o) for o in rows[start : start + PAGE_SIZE]],
+        "page": page,
+        "pages": max(1, -(-len(rows) // PAGE_SIZE)),
+    }
+
+
+@console.get("/bench/latest")
+def get_bench(store: SharedStore) -> dict[str, list[dict[str, Any]]]:
+    # One list per source, never merged (I-8).
+    return {
+        source: [to_dict(r) for r in store.list_benchmark_rows(source=source)]
+        for source in ("real", "simulated")
+    }
+
+
+def _warm_up(name: str, load: Callable[[], object]) -> None:
+    """Pay the slow first load before the first check. A failure never stops startup."""
+    try:
+        load()
+    except Exception as error:  # type only: a message could carry configuration
+        log.warning("%s not loaded: %s", name, type(error).__name__)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    app.state.store = get_store()  # the fake refuses to be built outside pytest (I-14)
+    _warm_up("store", app.state.store.warm)
+    _warm_up("tagger", lambda: checker.get_tagger().tag_many(["warm"]))
+    app.state.hits = {}
+    app.state.cap = GlobalCap()
+    yield
+
+
+def _refused(body: object, status: int, code: str) -> JSONResponse:
+    """A refused check still ends in the fixed no-match reply, never in silence."""
+    fields = body if isinstance(body, dict) else {}
+    lang = fields.get("lang") if fields.get("lang") in LANGS else DEFAULT_LANG
+    reply = replies.reply("no_match", None, [], lang, fields.get("money_moved") is True)
+    return JSONResponse({"reply": reply, "code": code}, status_code=status)
+
+
+async def _invalid_request(request: Request, error: RequestValidationError) -> Response:
+    # the framework's default body would echo the forwarded text
+    if request.url.path == "/check":
+        return _refused(error.body, 422, "invalid_request")
+    return Response(status_code=422)
+
+
+async def _rate_limited(request: Request, error: RateLimited) -> JSONResponse:
+    return _refused(error.body, 429, "rate_limited")
+
+
+def _too_large(path: str) -> Response:
+    # nothing was parsed, so the language is not known
+    return _refused(None, 413, "too_large") if path == "/check" else Response(status_code=413)
+
+
+async def _store_unavailable(request: Any, error: MekoError) -> JSONResponse:
+    """Console routes only: `POST /check` catches everything itself."""
+    log.warning("store failed: %s %s", type(error).__name__, error.code)
+    return JSONResponse({"detail": "store_unavailable"}, status_code=503)
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(lifespan=_lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_exception_handler(RequestValidationError, _invalid_request)
+    app.add_exception_handler(RateLimited, _rate_limited)
+    # a handler for this type runs inside the CORS middleware, so the browser can read it
+    app.add_exception_handler(MekoError, _store_unavailable)
+    app.add_middleware(BodyLimit, refuse=_too_large)  # added first, so CORS wraps it
+    origins = os.environ.get("DV_ALLOWED_ORIGINS", "").split(",")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[o.strip() for o in origins if o.strip()],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "X-Console-Key"],
+    )
+    app.include_router(public)
+    app.include_router(console)
+    return app
+
+
+app = create_app()

@@ -1,0 +1,193 @@
+"""Checker: design-doc Appendix A, safe abstention and the trace rules.
+
+The families are tiny hand-made models and the tagger is a keyword fake.
+"""
+
+import json
+
+import pytest
+
+from adapters.meko.fake import FakeStore
+from adapters.meko.records import EdgeRow, Family, StartRow
+from agents.checker import check
+from core import config, replies
+from core.script_model import Counts, to_rows, update_counts
+from core.types import Observation, Session, Turn
+
+SCAM, GENUINE = "fam_digital_arrest", "gen_bank"
+AUTH, ACC, THREAT, ISO = "mv_authority", "mv_accusation", "mv_threat", "mv_isolate"
+URG, BLOCK, HAND, PAY = "mv_urgency", "mv_block_verify", "mv_handoff", "mv_payment"
+
+ARREST = (
+    "Madam this is Inspector Sharma, Mumbai Cyber Cell. Your Aadhaar is used in money "
+    "laundering case. Do not disconnect and do not tell anyone, you are under digital arrest."
+)
+BANK = (
+    "Dear customer, we noticed an unusual transaction on your card ending 4417. If this was "
+    "not you, call the number on the back of your card."
+)
+
+
+NOW = "2026-12-25T10:00:00+00:00"
+
+
+class FakeTagger:
+    def __init__(self) -> None:
+        self.table = {
+            "Inspector Sharma": {AUTH: 0.97, ACC: 0.94, BLOCK: 0.88, ISO: 0.91, THREAT: 0.83},
+            "Dear customer": {AUTH: 0.95, URG: 0.9},
+        }
+
+    def tag_many(self, texts):
+        return [
+            next((dict(v) for k, v in self.table.items() if k in text), {AUTH: 0.1})
+            for text in texts
+        ]
+
+
+def _seed(store: FakeStore, family: str, scam_class: str, script: list[str], shared: bool) -> None:
+    store.upsert_family(Family(family, family, scam_class, "2026-12-24T00:00:00Z"), "test")
+    turns = [Turn("scammer", "x", "en", {m: 0.9}) for m in script]
+    session = Session(
+        1, "s", family, "decoy_01", "rc_comply", 0.5, turns, "timeout", "simulated", "sim_1", None
+    )
+    counts = Counts()
+    for _ in range(20):
+        counts = update_counts(counts, session, shared=shared)
+    rows = to_rows(counts)
+    for row in rows["edge"]:
+        store.upsert_edge(EdgeRow(**row), "seed", "test")
+    for row in rows["start"]:
+        store.upsert_start(StartRow(**row), "seed", "test")
+
+
+def _store(scam_shared: bool = True) -> FakeStore:
+    store = FakeStore()
+    _seed(
+        store, SCAM, "impersonation", [AUTH, ACC, BLOCK, ISO, THREAT, HAND, PAY, AUTH], scam_shared
+    )
+    _seed(store, GENUINE, "genuine", [AUTH, URG, AUTH, URG], True)
+    return store
+
+
+def _run(text: str, store: FakeStore, lang: str = "en", **kw) -> str:
+    reply, check_id = check(text, lang, store, check_id="c1", tagger=FakeTagger(), **kw)
+    assert check_id == "c1"
+    return reply
+
+
+def _no_match(lang: str = "en") -> str:
+    return replies.text("reply_no_match", lang)
+
+
+def test_appendix_a_scam_forward_matches_and_is_traced_without_its_text():
+    store = _store()
+    obs = Observation(
+        1, "obs-1", SCAM, "transition", {"from": AUTH, "to": ACC}, "decoy_01", "s", "private"
+    )
+    store.add_private(obs, "test")
+    shared = store.promote([obs.obs_id], "verifier")
+
+    reply = _run(ARREST, store, now=NOW)
+
+    assert reply.startswith(replies.text("reply_match", "en"))
+    for leak in ("fam_", "mv_", "digital", *"0123456789"):
+        assert leak not in reply
+    trace = store.read_trace("c1")
+    assert trace.agent_id == "checker"
+    assert trace.payload["checked_at"] == NOW
+    verdict = trace.payload["verdict"]
+    assert (verdict["state"], verdict["family_id"]) == ("match", SCAM)
+    assert verdict["evidence_obs"] == shared
+    dumped = json.dumps(trace.payload)
+    assert "Sharma" not in dumped and "Aadhaar" not in dumped
+    assert _run(ARREST, store) == reply  # repeating a check id is harmless
+
+
+def test_multi_line_forward_keeps_line_order():
+    store = _store()
+    assert _run(f"{ARREST}\n\n{ARREST}", store).startswith(replies.text("reply_match", "en"))
+    assert len(store.read_trace("c1").payload["moves"]) == 2
+
+
+@pytest.mark.parametrize("text", [BANK, "Hello sir", "", "  \n\n "])
+def test_genuine_untaggable_and_empty_forwards_do_not_match(text):
+    store = _store()
+    assert _run(text, store) == _no_match()
+    assert store.read_trace("c1").payload["verdict"]["state"] == "no_match"
+
+
+def test_uncorroborated_counts_never_change_the_reply():
+    assert _run(ARREST, _store(scam_shared=False)) == _no_match()
+
+
+def test_money_moved_gives_the_golden_hour_steps():
+    expected = replies.text("reply_money_moved", "hi")
+    assert _run(ARREST, _store(), lang="hi", money_moved=True) == expected
+
+
+def test_unknown_language_falls_back_to_english():
+    assert _run("Hello sir", _store(), lang="fr") == _no_match()
+
+
+@pytest.mark.parametrize("method", ["list_families", "search", "list_edges", "write_trace"])
+def test_store_failure_gives_the_no_match_reply(method, monkeypatch, caplog):
+    store = _store()
+
+    def fail(*args, **kwargs):
+        raise TimeoutError(f"boom {ARREST}")
+
+    monkeypatch.setattr(store, method, fail)
+    assert _run(ARREST, store, now=NOW) == _no_match()
+    assert "TimeoutError" in caplog.text and "Sharma" not in caplog.text
+    trace = store.read_trace("c1")
+    if method == "write_trace":
+        assert trace is None
+    else:
+        _assert_degraded(trace, "TimeoutError")
+
+
+@pytest.mark.parametrize("genuine_script", [None, [AUTH]], ids=["no_model", "no_edges"])
+def test_nothing_to_compare_with_is_a_normal_no_match(genuine_script):
+    store = FakeStore()
+    _seed(store, SCAM, "impersonation", [AUTH, ACC], True)
+    if genuine_script:  # one tagged turn: a start row and no edge
+        _seed(store, GENUINE, "genuine", genuine_script, True)
+    assert _run(ARREST, store, now=NOW) == _no_match()
+    payload = store.read_trace("c1").payload
+    assert "degraded" not in payload
+    assert payload["verdict"]["state"] == "no_match"
+
+
+def test_tagger_failure_is_traced_as_degraded(monkeypatch):
+    def fail(self, texts):
+        raise RuntimeError(texts[0])
+
+    monkeypatch.setattr(FakeTagger, "tag_many", fail)
+    store = _store()
+    assert _run(ARREST, store, now=NOW) == _no_match()
+    _assert_degraded(store.read_trace("c1"), "RuntimeError")
+
+
+def test_overflow_lines_are_joined_not_dropped():
+    seen = []
+
+    class Recording(FakeTagger):
+        def tag_many(self, texts):
+            seen.extend(texts)
+            return super().tag_many(texts)
+
+    text = "a\n" * config.CHECK_MAX_LINES + "b\nc"
+    check(text, "en", _store(), check_id="c1", tagger=Recording())
+    assert len(seen) == config.CHECK_MAX_LINES
+    assert seen[-1] == "a b c"
+
+
+def _assert_degraded(trace, reason: str) -> None:
+    assert trace.payload == {
+        "schema_version": 1,
+        "verdict": {"state": "no_match", "evidence_obs": []},
+        "degraded": True,
+        "reason": reason,
+        "checked_at": NOW,
+    }

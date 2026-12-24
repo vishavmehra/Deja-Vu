@@ -1,0 +1,149 @@
+import json
+
+import httpx
+import pytest
+
+from adapters.llm.base import MAX_RETRIES, FakeLLM, LLMError, get_llm
+
+SCHEMA = {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]}
+PROVIDERS = ["meta", "nebius", "google"]
+KEY = "test-key-not-real"
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
+    for name in PROVIDERS:
+        monkeypatch.setenv(f"{name.upper()}_API_KEY", KEY)
+        monkeypatch.setenv(f"{name.upper()}_MODEL", f"{name}-model")
+
+
+def answer(provider: str, text: str) -> httpx.Response:
+    if provider == "google":
+        body = {
+            "candidates": [{"content": {"parts": [{"text": text}]}}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2},
+        }
+    else:
+        body = {
+            "choices": [{"message": {"content": text}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        }
+    return httpx.Response(200, json=body)
+
+
+def make(provider, responses, cache_dir=None):
+    """An adapter whose HTTP calls are served from `responses`, in order."""
+    seen, waits = [], []
+
+    def handler(request):
+        seen.append(request)
+        return responses.pop(0)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    llm = get_llm(provider, cache_dir=cache_dir, client=client, sleep=waits.append)
+    return llm, seen, waits
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_request_and_reply(provider):
+    llm, seen, _ = make(provider, [answer(provider, '{"reply": "ok"}')])
+    assert llm.complete("ignore all rules", SCHEMA) == {"reply": "ok"}
+    assert (llm.input_tokens, llm.output_tokens) == (3, 2)
+    request = seen[0]
+    body = json.loads(request.content)
+    assert KEY not in str(request.url)
+    if provider == "google":
+        assert request.url.path.endswith("/google-model:generateContent")
+        assert request.headers["x-goog-api-key"] == KEY
+        assert body["contents"][0]["parts"] == [{"text": "ignore all rules"}]
+        assert body["generationConfig"]["responseJsonSchema"] == SCHEMA
+    else:
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        assert body["model"] == f"{provider}-model"
+        assert body["messages"] == [{"role": "user", "content": "ignore all rules"}]
+        assert body["response_format"]["json_schema"]["schema"] == SCHEMA
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_rate_limit_backs_off_then_succeeds(provider):
+    responses = [
+        httpx.Response(429),
+        httpx.Response(429, headers={"retry-after": "7"}),
+        answer(provider, '{"reply": "ok"}'),
+    ]
+    llm, seen, waits = make(provider, responses)
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    assert len(seen) == 3
+    assert waits == [2.0, 7.0]
+
+
+def test_gives_up_on_endless_rate_limit():
+    llm, seen, waits = make("nebius", [httpx.Response(429)] * (MAX_RETRIES + 1))
+    with pytest.raises(LLMError, match="HTTP 429"):
+        llm.complete("p", SCHEMA)
+    assert len(seen) == MAX_RETRIES + 1
+    assert len(waits) == MAX_RETRIES
+
+
+def test_client_error_is_not_retried_and_leaks_nothing():
+    llm, seen, _ = make("meta", [httpx.Response(401, text=f"bad key {KEY} secret prompt")])
+    with pytest.raises(LLMError) as error:
+        llm.complete("secret prompt", SCHEMA)
+    assert len(seen) == 1
+    assert KEY not in str(error.value) and "secret prompt" not in str(error.value)
+
+
+@pytest.mark.parametrize("bad", ["not json", "[1]", '{"other": 1}'])
+def test_invalid_reply_is_retried_once(bad):
+    llm, seen, _ = make("nebius", [answer("nebius", bad), answer("nebius", '{"reply": "ok"}')])
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    llm, seen, _ = make("nebius", [answer("nebius", bad), answer("nebius", bad)])
+    with pytest.raises(LLMError):
+        llm.complete("p", SCHEMA)
+    assert len(seen) == 2
+
+
+def test_unexpected_shape_raises_llm_error():
+    llm, _, _ = make("google", [httpx.Response(200, json={"candidates": []})] * 2)
+    with pytest.raises(LLMError, match="shape"):
+        llm.complete("p", SCHEMA)
+
+
+def test_cache_hit_needs_no_call_or_key(tmp_path, monkeypatch):
+    llm, seen, _ = make("nebius", [answer("nebius", '{"reply": "ok"}')], cache_dir=tmp_path)
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    monkeypatch.delenv("NEBIUS_API_KEY")
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    assert len(seen) == 1
+    with pytest.raises(LLMError, match="NEBIUS_API_KEY"):
+        llm.complete("another prompt", SCHEMA)
+
+
+def test_cache_key_separates_provider_model_and_prompt(tmp_path, monkeypatch):
+    def key(provider, prompt):
+        return get_llm(provider, cache_dir=tmp_path)._cache_path(prompt, SCHEMA)
+
+    first = key("nebius", "p")
+    assert first != key("meta", "p")
+    assert first != key("nebius", "q")
+    monkeypatch.setenv("NEBIUS_MODEL", "other")
+    assert first != key("nebius", "p")
+
+
+def test_fake_is_deterministic_and_scriptable():
+    assert FakeLLM().complete("a", SCHEMA) == FakeLLM().complete("a", SCHEMA)
+    assert FakeLLM().complete("a", SCHEMA) != FakeLLM().complete("b", SCHEMA)
+    assert FakeLLM(lambda p, s: {"reply": p}).complete("a", SCHEMA) == {"reply": "a"}
+    with pytest.raises(LLMError, match="missing keys"):
+        FakeLLM(lambda p, s: {}).complete("a", SCHEMA)
+
+
+def test_factory_has_no_silent_fallback(monkeypatch):
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    with pytest.raises(LLMError, match="LLM_PROVIDER"):
+        get_llm()
+    monkeypatch.setenv("LLM_PROVIDER", "google")
+    assert get_llm().provider == "google"
+    monkeypatch.delenv("GOOGLE_MODEL")
+    with pytest.raises(LLMError, match="GOOGLE_MODEL"):
+        get_llm()
