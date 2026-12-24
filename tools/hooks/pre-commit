@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Guard from docs/constraints.md section 11. Install: cp tools/hooks/pre-commit .git/hooks/pre-commit
+# A backstop only: passing it does not make a change allowed.
+
+# --diff-filter=d: removing a forbidden file from the index stays possible.
+bad=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=d \
+  | grep -iE '(^docs/|^data/|^scratch/|^sim/scripts/|(^|/)\.env|\.md"?$)' \
+  | grep -vE '^(README\.md|(web/)?\.env\.example)$')
+if [ -n "$bad" ]; then
+  echo "Blocked by docs/constraints.md:"; echo "$bad"; exit 1
+fi
+if git diff --cached | grep -E '^\+.*(mko_tkn_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})' >/dev/null; then
+  echo "Blocked: looks like a secret."; exit 1
+fi
+exit 0

@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 
 
 class Tagger(Protocol):
-    def tag_many(self, texts: Sequence[str]) -> list[dict[Move, float]]:
+    def tag_many(self, texts: Sequence[str], max_sentences: int = ...) -> list[dict[Move, float]]:
         """One {move: probability} per text."""
         ...
 
@@ -75,7 +75,10 @@ def _verdict(
     if len(lines) > config.CHECK_MAX_LINES:  # bound the tagging work without dropping text
         last = config.CHECK_MAX_LINES - 1
         lines[last:] = [" ".join(lines[last:])]
-    tagged = (tagger or get_tagger()).tag_many(lines) if lines else []
+    tagged = []
+    if lines:
+        tagger = tagger or get_tagger()
+        tagged = tagger.tag_many(lines, max_sentences=config.CHECK_MAX_SENTENCES)
     turns = [
         # `text` stays empty: alignment does not need it, so it goes no further than the tagger.
         Turn("unknown", "", lang, {m: p for m, p in probs.items() if p > config.TAG_MIN})

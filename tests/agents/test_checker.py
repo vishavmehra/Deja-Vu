@@ -38,7 +38,7 @@ class FakeTagger:
             "Dear customer": {AUTH: 0.95, URG: 0.9},
         }
 
-    def tag_many(self, texts):
+    def tag_many(self, texts, max_sentences=None):
         return [
             next((dict(v) for k, v in self.table.items() if k in text), {AUTH: 0.1})
             for text in texts
@@ -160,7 +160,7 @@ def test_nothing_to_compare_with_is_a_normal_no_match(genuine_script):
 
 
 def test_tagger_failure_is_traced_as_degraded(monkeypatch):
-    def fail(self, texts):
+    def fail(self, texts, max_sentences=None):
         raise RuntimeError(texts[0])
 
     monkeypatch.setattr(FakeTagger, "tag_many", fail)
@@ -173,7 +173,7 @@ def test_overflow_lines_are_joined_not_dropped():
     seen = []
 
     class Recording(FakeTagger):
-        def tag_many(self, texts):
+        def tag_many(self, texts, max_sentences=None):
             seen.extend(texts)
             return super().tag_many(texts)
 
@@ -181,6 +181,18 @@ def test_overflow_lines_are_joined_not_dropped():
     check(text, "en", _store(), check_id="c1", tagger=Recording())
     assert len(seen) == config.CHECK_MAX_LINES
     assert seen[-1] == "a b c"
+
+
+def test_checker_passes_the_smaller_sentence_limit():
+    limits = []
+
+    class Recording(FakeTagger):
+        def tag_many(self, texts, max_sentences=None):
+            limits.append(max_sentences)
+            return super().tag_many(texts)
+
+    check(ARREST, "en", _store(), check_id="c1", tagger=Recording())
+    assert limits == [config.CHECK_MAX_SENTENCES]
 
 
 def _assert_degraded(trace, reason: str) -> None:

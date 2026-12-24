@@ -162,8 +162,8 @@ A public clone does not include the trained tagger, its seed data or the simulat
 You need Python 3.11 or newer, and Node.js 20.19+ or 22.12+ for the console. Development has been on Windows. macOS and Linux steps are not yet tested.
 
 ```bash
-git clone <repo-url> deja-vu
-cd deja-vu
+git clone https://github.com/vishavmehra/Deja-Vu.git
+cd Deja-Vu
 python -m venv .venv
 source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu

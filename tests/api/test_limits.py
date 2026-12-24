@@ -13,7 +13,7 @@ NO_MATCH = replies.reply("no_match", None, [], "en")
 
 
 class SilentTagger:
-    def tag_many(self, texts: list[str]) -> list[dict]:
+    def tag_many(self, texts: list[str], max_sentences: int = 0) -> list[dict]:
         return [{} for _ in texts]
 
 
@@ -33,6 +33,11 @@ def client(env: pytest.MonkeyPatch) -> Iterator[TestClient]:
         yield test_client
 
 
+def _assert_not_degraded(client: TestClient, response: object) -> None:
+    trace = client.app.state.store.read_trace(response.json()["check_id"])
+    assert "degraded" not in trace.payload
+
+
 @pytest.mark.parametrize("name", ["DV_CHECK_PER_MINUTE", "DV_CHECK_PER_DAY"])
 def test_global_cap_answers_without_touching_the_store(env: pytest.MonkeyPatch, name: str) -> None:
     env.setenv(name, "2")
@@ -40,7 +45,9 @@ def test_global_cap_answers_without_touching_the_store(env: pytest.MonkeyPatch, 
         for _ in range(3):  # invalid requests cost nothing and use none of the cap
             assert client.post("/check", json={"text": ""}).status_code == 422
         for _ in range(2):
-            assert client.post("/check", json={"text": "hi"}).status_code == 200
+            response = client.post("/check", json={"text": "hi"})
+            assert response.status_code == 200
+            _assert_not_degraded(client, response)
 
         calls: list[str] = []
         for method in ("list_families", "search", "write_trace", "flush"):
@@ -72,9 +79,11 @@ def test_save_is_skipped_while_another_is_running(
     flushed: list[bool] = []
     env.setattr(client.app.state.store, "flush", lambda: flushed.append(True))
     with api.main._flush_lock:
-        assert client.post("/check", json={"text": "hi"}).status_code == 200
+        response = client.post("/check", json={"text": "hi"})
+    assert response.status_code == 200
+    _assert_not_degraded(client, response)
     assert flushed == []
-    client.post("/check", json={"text": "hi"})
+    _assert_not_degraded(client, client.post("/check", json={"text": "hi"}))
     assert flushed == [True]
 
 
@@ -111,7 +120,9 @@ def test_body_limit_counts_streamed_chunks() -> None:
 
 
 def test_longest_text_fits_under_the_body_limit(client: TestClient) -> None:
-    assert client.post("/check", json={"text": "क" * 10_000}).status_code == 200
+    response = client.post("/check", json={"text": "क" * 10_000})
+    assert response.status_code == 200
+    _assert_not_degraded(client, response)
 
 
 def test_oldest_client_is_evicted_not_everyone(env: pytest.MonkeyPatch) -> None:
@@ -120,5 +131,5 @@ def test_oldest_client_is_evicted_not_everyone(env: pytest.MonkeyPatch) -> None:
     with TestClient(app) as client:
         hits = app.state.hits
         hits.update({"old": api.deps.deque(), "busy": api.deps.deque([1.0])})
-        client.post("/check", json={"text": "hi"})
+        _assert_not_degraded(client, client.post("/check", json={"text": "hi"}))
     assert list(hits) == ["busy", "testclient"]

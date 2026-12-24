@@ -1,0 +1,107 @@
+"""Train the move head from <data>/train and calibrate it on <data>/calib.
+
+Each split is either `<data>/<split>.jsonl` or a folder `<data>/<split>/` of .json and
+.jsonl files. A record is a turn ({text, moves}) or a conversation ({turns: [...]}),
+as in docs/evaluation.md. The frozen test split is refused.
+
+Without --data: data/gold if it has a training split, else the synthetic seed set in
+data/seed (write it with `python -m tools.make_seed_set`). An optional <data>/meta.json
+names the set; it is stored in the head with the line counts.
+
+    python -m tagger.train [--data DIR] [--seed 7] [--out models/tagger_head.joblib]
+"""
+
+import argparse
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+from core.taxonomy import MOVES
+from tagger.model import HEAD_PATH, Encoder, MoveTagger, SentenceEncoder
+
+_REPO = Path(__file__).resolve().parents[1]
+
+
+def refuse_test_split(path: Path) -> None:
+    """Raise if `path` is, or is inside, a data/gold/test folder (links resolved)."""
+    parts = [p.lower() for p in Path(path).resolve().parts]
+    if any(parts[i : i + 3] == ["data", "gold", "test"] for i in range(len(parts) - 2)):
+        raise PermissionError(f"refusing to read the frozen test split: {path}")
+
+
+def _files(data: Path, split: str) -> list[Path]:
+    single = data / f"{split}.jsonl"
+    if single.is_file():
+        return [single]
+    folder = data / split
+    refuse_test_split(folder)
+    return sorted(p for p in folder.glob("*") if p.suffix in (".json", ".jsonl"))
+
+
+def load_split(data: Path, split: str) -> list[tuple[str, set[str]]]:
+    """(text, moves) for every unquoted turn that is not the target's."""
+    refuse_test_split(data)
+    rows: list[tuple[str, set[str]]] = []
+    for path in _files(data, split):
+        refuse_test_split(path)
+        content = path.read_text(encoding="utf-8")
+        if path.suffix == ".jsonl":
+            records = [json.loads(line) for line in content.splitlines() if line.strip()]
+        else:
+            loaded = json.loads(content)
+            records = loaded if isinstance(loaded, list) else [loaded]
+        for record in records:
+            for turn in record.get("turns", [record]):
+                if turn.get("speaker") == "target" or turn.get("quoted"):
+                    continue
+                moves = set(turn["moves"])
+                if unknown := moves - set(MOVES):
+                    raise ValueError(f"{path}: unknown move(s) {sorted(unknown)}")
+                rows.append((turn["text"], moves))
+    return rows
+
+
+def default_data(root: Path = _REPO / "data") -> Path:
+    """The gold set when it has training files, otherwise the synthetic seed set."""
+    gold = root / "gold"
+    return gold if _files(gold, "train") else root / "seed"
+
+
+def _meta(data: Path) -> dict[str, object]:
+    path = data / "meta.json"
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {"seed_set": data.name, "provenance": "unrecorded", "generator_seed": None}
+
+
+def train_from(data: Path, encoder: Encoder, seed: int) -> MoveTagger:
+    train, calib = load_split(data, "train"), load_split(data, "calib")
+    if not train:
+        raise ValueError(f"no training turns under {data}")
+    meta = _meta(data)
+    if held_out := load_split(data, "eval"):
+        meta["eval_lines"] = len(held_out)  # counted only; nothing is fitted on it
+    tagger = MoveTagger.train(encoder, train, calib, seed, meta)
+    raw = [m for m in MOVES if m not in tagger.calibrators]
+    print(f"train turns: {len(train)}  calib turns: {len(calib)}")
+    print(f"calibrated moves: {len(tagger.calibrators)}/{len(MOVES)}")
+    if raw:
+        print(f"UNCALIBRATED (too few calib positives): {', '.join(raw)}")
+    return tagger
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Train the move tagger head.")
+    parser.add_argument("--data", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--out", type=Path, default=HEAD_PATH)
+    args = parser.parse_args(argv)
+    data = args.data or default_data()
+    refuse_test_split(data)
+    print(f"training data: {data}")
+    train_from(data, SentenceEncoder(), args.seed).save(args.out)
+    print(f"saved {args.out}")
+
+
+if __name__ == "__main__":
+    main()

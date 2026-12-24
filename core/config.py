@@ -17,9 +17,14 @@ BACKOFF_K3 = 20  # scam class leans on global
 GLOBAL_ALPHA = 1.0  # add-alpha smoothing of the global distribution
 CANDIDATE_TOP_N = 20  # search results used to pick candidate families
 PREDICT_TOP_K = 3  # number of next moves returned
-# Most lines the checker tags per forward; the rest join the last one. Without a cap a
-# 10,000-character message of one-letter lines holds the single CPU thread. 200 holds a long chat.
-CHECK_MAX_LINES = 200
+# Most lines the checker tags per forward; overflow lines are joined into the last kept line.
+# Measured idle, real encoder, one CPU thread: 20 short lines 0.7 s, 60 short 1.3 s, 200 short
+# 3.95 s; 1 long line (3 sentences) 0.23 s, 20 long 3.94 s, 60 long 5.84 s, 200 long 13.49 s.
+# The whole check has CHECK_BUDGET_S, and the store search on the same path has its own deadline.
+CHECK_MAX_LINES = 20
+# Most sentences the checker tags on top of the whole lines (tagger/split.py); later sentences
+# are seen only inside their whole line. The learning plane keeps the larger default.
+CHECK_MAX_SENTENCES = 32
 
 # --- Corroboration, influence and entities (section 4) ---
 CORROBORATION_MIN = 2  # independent decoys needed to promote

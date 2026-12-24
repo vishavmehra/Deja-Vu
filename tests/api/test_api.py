@@ -24,7 +24,7 @@ GET_ROUTES = (
 
 
 class SilentTagger:
-    def tag_many(self, texts: list[str]) -> list[dict]:
+    def tag_many(self, texts: list[str], max_sentences: int = 0) -> list[dict]:
         return [{} for _ in texts]
 
 
@@ -43,8 +43,15 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
         yield test_client
 
 
+def _assert_not_degraded(client: TestClient, response: object) -> None:
+    trace = client.app.state.store.read_trace(response.json()["check_id"])
+    assert "degraded" not in trace.payload
+
+
 def test_check_returns_only_reply_and_check_id(client: TestClient) -> None:
-    body = client.post("/check", json={"text": "hello sir"}).json()
+    response = client.post("/check", json={"text": "hello sir"})
+    _assert_not_degraded(client, response)
+    body = response.json()
     assert set(body) == {"reply", "check_id"}
     assert body["reply"] == replies.reply("no_match", None, [], "en")
 
@@ -53,7 +60,9 @@ def test_check_trace_is_readable_with_the_key(client: TestClient) -> None:
     store = client.app.state.store  # alignment needs a genuine-contact model to reach a verdict
     store.upsert_family(Family("fam_g", "G", "genuine", "2026-12-24T00:00:00Z"), "t")
     store.upsert_edge(EdgeRow("fam_g", "mv_authority", "mv_urgency", "rc_comply", 1, 1), "s", "t")
-    check_id = client.post("/check", json={"text": "hello sir"}).json()["check_id"]
+    response = client.post("/check", json={"text": "hello sir"})
+    _assert_not_degraded(client, response)
+    check_id = response.json()["check_id"]
     trace = client.get(f"/check/{check_id}/trace", headers=AUTH).json()
     assert trace["check_id"] == check_id
     assert trace["state"] == "no_match"
@@ -72,7 +81,7 @@ def test_degraded_check_is_still_traceable(
 
 
 class ThreatTagger:
-    def tag_many(self, texts: list[str]) -> list[dict]:
+    def tag_many(self, texts: list[str], max_sentences: int = 0) -> list[dict]:
         return [{"mv_threat": 0.9} for _ in texts]
 
 
@@ -95,12 +104,15 @@ def test_store_failure_still_gives_the_fixed_reply(
     assert response.json()["reply"] == replies.reply("no_match", None, [], "en")
     assert "secret words" not in caplog.text
     assert ("not saved: MekoError" in caplog.text) == ("flush" in broken)
+    if "search" not in broken:  # only the save failed, so the check itself is a normal one
+        _assert_not_degraded(client, response)
 
 
 def test_each_check_is_flushed(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     flushed: list[bool] = []
     monkeypatch.setattr(client.app.state.store, "flush", lambda: flushed.append(True))
-    client.post("/check", json={"text": "hello sir"})
+    response = client.post("/check", json={"text": "hello sir"})
+    _assert_not_degraded(client, response)
     assert flushed == [True]
 
 
@@ -128,6 +140,8 @@ def test_failed_warm_up_does_not_stop_startup(
         monkeypatch.setattr("adapters.meko.fake.FakeStore.warm", _unreachable)
     with TestClient(api.main.create_app()) as started:
         response = started.post("/check", json={"text": "hello sir"})
+        if broken == "store":  # a broken tagger degrades the check; a failed warm-up does not
+            _assert_not_degraded(started, response)
     assert response.json()["reply"] == replies.reply("no_match", None, [], "en")
     assert f"{broken} not loaded: MekoError" in caplog.text
     assert "secret words" not in caplog.text
@@ -137,7 +151,7 @@ def test_tagger_and_store_are_warmed_at_startup(monkeypatch: pytest.MonkeyPatch)
     warmed: list[str] = []
 
     class Tagger(SilentTagger):
-        def tag_many(self, texts: list[str]) -> list[dict]:
+        def tag_many(self, texts: list[str], max_sentences: int = 0) -> list[dict]:
             warmed.append("tagger")
             return super().tag_many(texts)
 
@@ -259,7 +273,7 @@ def test_unreadable_language_falls_back_without_echo(client: TestClient, content
 @pytest.mark.parametrize("lang", ["en", "hi"])
 def test_rate_limited_check_still_gets_the_fixed_reply(client: TestClient, lang: str) -> None:
     for _ in range(RATE_LIMIT):
-        client.post("/check", json={"text": "hi"})
+        _assert_not_degraded(client, client.post("/check", json={"text": "hi"}))
     response = client.post("/check", json={"text": "secret words", "lang": lang})
     assert response.status_code == 429
     assert response.json() == {
@@ -282,8 +296,10 @@ def test_checker_failure_gives_the_fixed_no_match_reply(
 
 
 def test_check_is_rate_limited_without_a_console_key(client: TestClient) -> None:
-    codes = [client.post("/check", json={"text": "hi"}).status_code for _ in range(RATE_LIMIT + 1)]
-    assert codes == [200] * RATE_LIMIT + [429]
+    responses = [client.post("/check", json={"text": "hi"}) for _ in range(RATE_LIMIT + 1)]
+    assert [r.status_code for r in responses] == [200] * RATE_LIMIT + [429]
+    for response in responses[:-1]:
+        _assert_not_degraded(client, response)
 
 
 def test_cors_allows_only_configured_origins(client: TestClient) -> None:

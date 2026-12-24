@@ -26,7 +26,9 @@ class _Encoder:
 class _Tagger:
     encoder = _Encoder()
 
-    def tag_many(self, texts: Sequence[str]) -> list[dict[str, float]]:
+    def tag_many(
+        self, texts: Sequence[str], max_sentences: int | None = None
+    ) -> list[dict[str, float]]:
         def move(text: str) -> str:
             if "case" in text:
                 return "mv_threat"
