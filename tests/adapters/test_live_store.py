@@ -7,7 +7,6 @@ import base64
 import hashlib
 import json
 import threading
-import time
 from dataclasses import replace
 
 import httpx
@@ -17,6 +16,7 @@ from adapters.meko.client import MekoClient, MekoError
 from adapters.meko.records import BenchmarkRow, EdgeRow, Family, GraphVersionRow, StartRow
 from adapters.meko.store import LiveStore
 from core.types import Assignment, Entity, Observation, Session, Turn
+from tests.integration.test_meko_live import not_throwaway
 
 
 class Server:
@@ -93,13 +93,13 @@ class Server:
 
     def artifact_put(self, content_base64, **args):
         digest = hashlib.sha256(base64.b64decode(content_base64)).hexdigest()
-        self.artifacts[digest] = content_base64
+        self.artifacts[args["datapack_id"], digest] = content_base64
         return {"content_hash": digest}
 
-    def artifact_get(self, content_hash, **args):
-        if content_hash not in self.artifacts:
+    def artifact_get(self, content_hash, datapack_id, **args):
+        if (datapack_id, content_hash) not in self.artifacts:
             return {"error": "not_found"}
-        return {"content_base64": self.artifacts[content_hash]}
+        return {"content_base64": self.artifacts[datapack_id, content_hash]}
 
 
 @pytest.fixture
@@ -264,6 +264,22 @@ def test_artifacts(server):
         store.upload_knowledge(b"x" * (5 * 1024 * 1024 + 1), "big.txt", "setup")
 
 
+def test_evidence_artifacts_live_in_the_intel_pack(server):
+    store = make(server)
+    playbook = store.put_artifact(b"p", "playbook_fam_x_v1.json", "librarian")
+    evidence = store.put_artifact(b"e", "evidence_ent_s1.json", "tracer")
+    assert set(server.artifacts) == {("pack-ops", playbook), ("pack-intel", evidence)}
+    fresh = make(server)
+    assert (fresh.get_artifact(playbook), fresh.get_artifact(evidence)) == (b"p", b"e")
+
+
+def test_trace_turn_body_carries_the_schema_version(server):
+    with make(server) as store:
+        store.write_trace("tracer:1", "tracer", {"action": "entity"})
+    (turn,) = [t for c in server.conversations.values() for t in c["messages"].values()]
+    assert json.loads(turn["output"]) == {"schema_version": 1, "trace_ids": ["tracer:1"]}
+
+
 def test_large_batches_are_split(server):
     store = make(server)
     for i in range(200):
@@ -350,21 +366,6 @@ def test_first_save_wins_in_a_new_process(server):
     assert later.get_conversation("s1") == session()
 
 
-def test_refresh_sees_what_another_process_wrote(server):
-    reader, writer = make(server), make(server)
-    assert reader.list_assignments() == []
-    assert reader.list_conversations() == []
-    with writer:
-        writer.save_conversation(session(), "decoy_01")
-        writer.create_assignment(assignment("a"), "strategist")
-    assert reader.list_assignments() == []  # loaded once until asked
-    reader.create_assignment(assignment("mine"), "strategist")  # unsaved rows survive
-    reader.refresh()
-    assert [a.assign_id for a in reader.list_assignments()] == ["mine", "a"]
-    assert [s.session_id for s in reader.list_conversations()] == ["s1"]
-    reader.flush()
-
-
 def test_calls_are_counted_by_purpose(server):
     store = make(server)
     store.search("mv_payment")
@@ -406,63 +407,49 @@ def test_search_keeps_meko_quality_and_token_savings(server):
     assert meta.token_savings == {"tokens_saved": 5}
 
 
-def test_refresh_on_the_check_path_does_not_retry_and_keeps_the_old_state(server):
+def test_live_round_refuses_datapacks_that_are_not_throwaway():
+    env = {
+        "MEKO_DATAPACK_OPS": "dv-test-2026-12-25",
+        "MEKO_DATAPACK_FAM_INVESTMENT": "dv-fam-investment",
+        "MEKO_DATAPACK_NEGATIVES": "",
+        "MEKO_API_KEY": "x",
+    }
+    assert not_throwaway(env) == ["MEKO_DATAPACK_FAM_INVESTMENT"]
+
+
+def test_one_bad_record_is_skipped_and_the_rest_load(server, caplog):
+    with make(server) as store:
+        store.save_conversation(session("good"), "decoy_01")
+        store.save_conversation(session("bad"), "decoy_01")
+        store.set_turn_moves("good", [{"mv_payment": 0.9}], "cartographer")
+        store.upsert_start(StartRow("fam_x", "mv_authority", 1), "k1", "cartographer")
+        store.upsert_start(StartRow("fam_x", "mv_threat", 1), "k2", "cartographer")
+    # corrupt what Meko holds: one start row, one moves row, one saved session
+    server.memories = [
+        (p, i, t.replace("mv_threat", "mv_bogus").replace("mv_payment", "mv_odd"))
+        for p, i, t in server.memories
+    ]
+    for conversation in server.conversations.values():
+        if conversation["title"] == "dv-session bad":
+            (turn,) = conversation["messages"].values()
+            body = json.loads(turn["output"])
+            body["session"]["turns"][0]["moves"] = {"mv_bogus": 1.0}
+            turn["output"] = json.dumps(body)
+    fresh = make(server)
+    fresh.refresh()
+    fresh.refresh()  # a row is reported once, however often it is read
+    assert [s.move for s in fresh.list_starts()] == ["mv_authority"]
+    assert [s.session_id for s in fresh.list_conversations()] == ["good"]
+    assert fresh.get_conversation("good").turns[0].moves == {}
+    assert fresh.skipped_counts() == {"start": 1, "moves": 1, "session": 1}
+    assert "pay now" not in caplog.text
+
+
+def test_live_refuses_an_unknown_move_before_sending_the_memory(server):
     store = make(server)
-    with make(server) as writer:
-        writer.create_assignment(assignment("a"), "strategist")
-    store.warm()
-    seen = []
-
-    def down(**args):
-        seen.append(args)
-        raise httpx.ReadTimeout("slow")
-
-    plain, server.memory_get_all = server.memory_get_all, down
-    with store.purpose("check"), pytest.raises(MekoError) as raised:
-        store.refresh()
-    assert (raised.value.code, len(seen)) == ("timeout", 1)
-    assert [a.assign_id for a in store.list_assignments()] == ["a"]  # no reload on read
-    assert len(seen) == 1
-    with pytest.raises(MekoError):
-        store.refresh()  # any other purpose keeps the retries
-    assert len(seen) == 4
-    server.memory_get_all = plain
-    store.refresh()
-
-
-def test_the_check_deadline_covers_the_whole_refresh(server, monkeypatch):
-    monkeypatch.setattr("adapters.meko.live.CHECK_PATH_BUDGET_S", 0.2)
-    store = make(server)
-    plain, seen = server.memory_get_all, []
-
-    def slow(**args):
-        seen.append(args)
-        time.sleep(0.3)  # one reply uses up the budget of all datapacks
-        return plain(**args)
-
-    server.memory_get_all = slow
-    with store.purpose("check"), pytest.raises(MekoError, match="out of time"):
-        store.refresh()
-    assert len(seen) == 1
-    server.memory_get_all = plain
-
-
-def test_a_check_refresh_does_not_wait_for_a_busy_store(server, monkeypatch):
-    monkeypatch.setattr("adapters.meko.live.CHECK_PATH_BUDGET_S", 0.05)
-    store = make(server)
-    held, release = threading.Event(), threading.Event()
-
-    def hold():
-        with store._lock:
-            held.set()
-            release.wait(timeout=5)
-
-    other = threading.Thread(target=hold)
-    other.start()
-    held.wait(timeout=5)
-    try:
-        with store.purpose("check"), pytest.raises(MekoError, match="out of time"):
-            store.refresh()
-    finally:
-        release.set()
-        other.join()
+    with pytest.raises(ValueError):
+        store.add_private(replace(obs(), payload={"from": "mv_bogus"}), "decoy_01")
+    edge = EdgeRow("fam_x", "mv_bogus", "mv_payment", "rc_comply", count=1)
+    with pytest.raises(ValueError):
+        store.upsert_edge(edge, "k", "cartographer")
+    assert server.memories == [] and store.list_edges() == []

@@ -2,9 +2,10 @@
 
 The full run clones the committed repository into a new folder and follows README.md. It
 installs from the network, so it is opt-in (DV_AT12_CLEAN_CHECKOUT=1), and it needs what
-README "What you need to bring" lists: live Meko on an empty datapack, an LLM key, your own
-training lines (DV_AT12_TRAIN_DIR) and simulator scripts (DV_AT12_SCRIPTS_DIR). The
-scripts are copied, never opened here.
+README "What you need to bring" lists: live Meko, an LLM key and your own simulator scripts
+(DV_AT12_SCRIPTS_DIR; copied, never opened here). The tagger is built from the synthetic seed
+set. The benchmark gets its own empty datapack (DV_AT12_BENCH_DATAPACK), because README keeps
+sample sessions and benchmark runs apart.
 """
 
 import importlib.util
@@ -15,7 +16,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tests.acceptance._support import ROOT, live, live_llm_vars
+import pytest
+
+from adapters.meko.fake import FakeStore
+from bench import run as bench_run
+from orchestrate.runner import run_rounds
+from tests.acceptance._support import NOW, ROOT, SALT, KeywordTagger, live, live_llm_vars
 
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 CHECK = (
@@ -35,11 +41,43 @@ def test_at_12_every_command_the_readme_names_exists() -> None:
         assert (ROOT / path).is_file(), path
 
 
+def test_at_12_shipped_samples_run_a_round_and_are_refused_by_the_benchmark(
+    tmp_path: Path,
+) -> None:
+    """AT-12: what a clone can run with its own files (README step 4), and may not report."""
+    samples = ROOT / "sim" / "sample_scripts"
+    store = FakeStore()
+    (summary,) = run_rounds(
+        store,
+        rounds=1,
+        seed=7,
+        scripts_dir=samples,
+        tagger=KeywordTagger(),
+        salt=SALT,
+        clock=lambda: NOW,
+    )
+    assert summary["skipped"] == [] and summary["round_id"] == "s7-sample-r0"
+    sessions = store.list_conversations()
+    assert sessions and all("-sample-" in s.session_id for s in sessions)
+
+    with pytest.raises(SystemExit, match="sample scripts"):
+        bench_run.run_benchmark(
+            lambda condition: FakeStore(),
+            seed=7,
+            quick=True,
+            llm=None,
+            tagger=KeywordTagger(),
+            scripts_dir=samples,
+            out_dir=tmp_path,
+        )
+
+
 class TestFull:
     pytestmark = live(
         "DV_AT12_CLEAN_CHECKOUT",
-        "DV_AT12_TRAIN_DIR",
         "DV_AT12_SCRIPTS_DIR",
+        "DV_AT12_BENCH_DATAPACK",
+        "MEKO_DATAPACK_INTEL",
         "MEKO_DATAPACK_NEGATIVES",
         *live_llm_vars(),
     )
@@ -63,10 +101,23 @@ class TestFull:
         run(python, "-m", "pip", "install", "-e", ".[dev]")
         run(python, "-m", "pytest", "-q", with_meko=False)
 
-        shutil.copytree(os.environ["DV_AT12_TRAIN_DIR"], repo / "data" / "mine")
-        shutil.copytree(os.environ["DV_AT12_SCRIPTS_DIR"], repo / "sim" / "scripts")
-        run(python, "-m", "tagger.train", "--data", "data/mine")
-        run(python, "-m", "bench.run", "--quick", "--llm", "--seed", "7")
+        run(python, "-m", "tools.make_seed_set")
+        run(python, "-m", "tagger.train")
         run(python, "-m", "tools.make_negative_set")
         run(python, "-m", "tools.seed_negatives")
+        run(
+            python,
+            "-m",
+            "orchestrate.runner",
+            "--rounds",
+            "1",
+            "--scripts-dir",
+            "sim/sample_scripts",
+        )
         run(python, "-c", CHECK)
+
+        shutil.copytree(os.environ["DV_AT12_SCRIPTS_DIR"], repo / "sim" / "scripts")
+        for name in [k for k in env if k.startswith("MEKO_DATAPACK_FAM_")]:
+            del env[name]
+        env["MEKO_DATAPACK_OPS"] = os.environ["DV_AT12_BENCH_DATAPACK"]
+        run(python, "-m", "bench.run", "--quick", "--llm", "--seed", "7")

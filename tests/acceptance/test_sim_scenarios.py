@@ -88,6 +88,9 @@ def test_poisoner_leaves_the_shared_graph_unchanged(store: FakeStore) -> None:
     assert store.list_edges()  # it was counted for exploration
     assert store.list_observations(status="shared") == []
     assert all(e.shared_count == 0 for e in store.list_edges())
+    holds = store.list_traces(prefix="verifier:hold:")
+    assert holds
+    assert all("held private, not quarantined" in t.payload["reason"] for t in holds)
 
 
 @pytest.mark.xfail(

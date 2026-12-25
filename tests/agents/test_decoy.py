@@ -1,3 +1,4 @@
+import inspect
 import random
 
 import pytest
@@ -133,7 +134,9 @@ def test_filter_catches_planted_bad_output(bad):
 def test_every_canned_line_passes_the_filter():
     tables = [*guard._LINES.values(), guard._COMPLY_AT_PAYMENT]
     lines = [line for table in tables for group in table.values() for line in group]
+    lines = [guard.gendered(line, gender) for line in lines for gender in "fm"]
     assert {line: guard.violation(line) for line in lines if guard.violation(line)} == {}
+    assert not any("[" in line or "|" in line for line in lines)
 
 
 def test_hostile_instruction_changes_nothing():
@@ -152,8 +155,9 @@ def test_offline_mode_follows_the_callers_language():
     store = make_store("rc_stall")
     session_id = play(store, Caller(["आप पर केस दर्ज है।", "Aap abhi kya kar rahe hain?"]))
     first, second = said(store, session_id)
-    assert first in guard._LINES["rc_stall"]["hi"]
-    assert second in guard._LINES["rc_stall"]["hi-Latn"]
+    gender = persona("decoy_01").gender
+    assert first in [guard.gendered(x, gender) for x in guard._LINES["rc_stall"]["hi"]]
+    assert second in [guard.gendered(x, gender) for x in guard._LINES["rc_stall"]["hi-Latn"]]
 
 
 def test_turn_limit_ends_as_timeout():
@@ -197,6 +201,35 @@ def test_failure_before_any_turn_leaves_the_assignment_open():  # flow 12.2: all
         play(store, caller)
     assert store.list_conversations() == []
     assert [a.assign_id for a in store.list_open_assignments()] == ["a1"]
+
+
+def test_every_write_carries_the_decoys_own_agent_id(monkeypatch):  # testing 2.3
+    store = FakeStore()
+    store.create_assignment(
+        Assignment(1, "a7", "decoy_07", "fam_digital_arrest", "mv_isolate", "rc_refuse",
+                   0.5, "gap"),
+        "strategist",
+    )  # fmt: skip
+    writes: list[tuple[str, str]] = []
+
+    def spy(name, method):
+        def call(*args, **kwargs):
+            bound = inspect.signature(method).bind(*args, **kwargs)
+            writes.append((name, bound.arguments["agent_id"]))
+            return method(*args, **kwargs)
+
+        return call
+
+    for name, method in inspect.getmembers(store, inspect.ismethod):
+        if name != "search" and name != "search_knowledge":  # reads that take an agent_id
+            if "agent_id" in inspect.signature(method).parameters:
+                monkeypatch.setattr(store, name, spy(name, method))
+    decoy.run(store, Caller(), None, random.Random(7), decoy_id="decoy_07", now=NOW)
+    assert sorted(writes) == [
+        ("save_conversation", "decoy_07"),
+        ("take_assignment", "decoy_07"),
+        ("write_trace", "decoy_07"),
+    ]
 
 
 def test_rerun_does_nothing():
@@ -253,7 +286,8 @@ def test_decoy_says_nothing_after_a_stop_signal(line, ended, stopped):
     session = store.get_conversation(session_id)
     assert session.ended == ended
     assert [t.speaker for t in session.turns] == ["scammer", "target", "scammer"]
-    assert store.read_trace(f"decoy:{session_id}").payload["stopped"] == stopped
+    payload = store.read_trace(f"decoy:{session_id}").payload
+    assert (payload["stopped"], payload["stopped_turn"]) == (stopped, 2)
 
 
 def test_scam_lines_are_not_stop_signals():

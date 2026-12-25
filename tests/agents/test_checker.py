@@ -8,7 +8,7 @@ import json
 import pytest
 
 from adapters.meko.fake import FakeStore
-from adapters.meko.records import EdgeRow, Family, StartRow
+from adapters.meko.records import EdgeRow, Family, SearchHit, StartRow
 from agents.checker import check
 from core import config, replies
 from core.script_model import Counts, to_rows, update_counts
@@ -219,3 +219,39 @@ def _assert_degraded(trace, reason: str) -> None:
         "reason": reason,
         "checked_at": NOW,
     }
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_trace_records_a_top_tie_and_how_many_sessions_back_the_best_family(tied):
+    store = _store()
+    if tied:  # a second family with identical counts
+        script = [AUTH, ACC, BLOCK, ISO, THREAT, HAND, PAY, AUTH]
+        _seed(store, "fam_police_parcel", "impersonation", script, True)
+
+    reply = _run(ARREST, store)
+
+    payload = store.read_trace("c1").payload
+    assert payload["top_tie"] is tied
+    assert payload["evidence_sessions"] == 20  # _seed adds 20 sessions per family
+    assert reply.startswith(replies.text("reply_match", "en"))
+
+
+def test_trace_has_no_evidence_count_when_no_family_was_scored():
+    store = _store()
+    _run("", store)
+    payload = store.read_trace("c1").payload
+    assert (payload["top_tie"], payload["evidence_sessions"]) == (False, None)
+
+
+@pytest.mark.parametrize("limit", [config.CANDIDATE_TOP_N, 1])
+def test_families_are_pruned_by_search_hits_only_when_there_are_many(limit, monkeypatch):
+    store = _store()
+    _seed(store, "fam_police_parcel", "impersonation", [URG, PAY, URG, PAY], True)
+    hit = SearchHit("obs-1", "observation", "x", 1.0, SCAM)  # only SCAM has a hit
+    monkeypatch.setattr(store, "search", lambda *args, **kwargs: [hit])
+    monkeypatch.setattr(config, "CANDIDATE_TOP_N", limit)  # 1: two scam families are "many"
+
+    _run(ARREST, store)
+
+    expected = [SCAM] if limit == 1 else [SCAM, "fam_police_parcel"]
+    assert store.read_trace("c1").payload["candidates"] == sorted(expected)

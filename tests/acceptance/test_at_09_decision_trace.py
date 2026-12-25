@@ -4,10 +4,13 @@ The "under 2 minutes of effort" reading and the browser view are manual (testing
 here one request with one id must already hold everything the reader needs.
 """
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from agents import auditor
-from tests.acceptance._support import ARREST, CONSOLE_KEY, NOW
+from orchestrate.runner import run_rounds
+from tests.acceptance._support import ARREST, CONSOLE_KEY, NOW, SALT, KeywordTagger
 
 HEADERS = {"X-Console-Key": CONSOLE_KEY}
 
@@ -33,3 +36,24 @@ def test_at_09_why_was_this_flagged(mapped: TestClient) -> None:
     explained = mapped.get(url, headers=HEADERS).json()
     _assert_explains(explained)
     assert {"decoy_01", "decoy_02"} <= set(explained["decoys"])
+
+
+def test_at_09_the_next_learning_round_publishes_the_explanation(
+    mapped: TestClient, scripts: Path
+) -> None:
+    """AT-09 (D-49): the runner's last step explains the checks made since the round before."""
+    check_id = mapped.post("/check", json={"text": ARREST}).json()["check_id"]
+    store = mapped.app.state.store
+    assert store.read_trace(f"auditor:explain:{check_id}") is None
+    (summary,) = run_rounds(
+        store,
+        rounds=1,
+        seed=7,
+        decoys=1,
+        scripts_dir=scripts,
+        tagger=KeywordTagger(),
+        salt=SALT,
+        clock=lambda: NOW,
+    )
+    assert summary["explained"] >= 1 and summary["skipped"] == []
+    assert store.read_trace(f"auditor:explain:{check_id}") is not None

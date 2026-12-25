@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 import api.deps
 import api.main
-from core import replies
+from core import config, replies
 
 ORIGIN = "http://console.test"
 NO_MATCH = replies.reply("no_match", None, [], "en")
@@ -89,7 +89,7 @@ def test_save_is_skipped_while_another_is_running(
 
 @pytest.mark.parametrize("streamed", [False, True])
 def test_large_body_is_refused_with_the_fixed_reply(client: TestClient, streamed: bool) -> None:
-    body = b'{"text": "' + b"x" * api.deps.MAX_BODY_BYTES + b'"}'
+    body = b'{"text": "' + b"x" * config.API_MAX_BODY_BYTES + b'"}'
     response = client.post(
         "/check",
         content=iter([body[:1000], body[1000:]]) if streamed else body,
@@ -126,13 +126,13 @@ def test_longest_text_fits_under_the_body_limit(client: TestClient) -> None:
 
 
 def test_oldest_client_is_evicted_not_everyone(env: pytest.MonkeyPatch) -> None:
-    env.setattr(api.deps, "MAX_CLIENTS", 2)
+    env.setattr(config, "API_MAX_CLIENTS", 2)
     app = api.main.create_app()
     with TestClient(app) as client:
-        hits = app.state.hits
-        hits.update({"old": api.deps.deque(), "busy": api.deps.deque([1.0])})
+        clients = app.state.clients
+        clients.update({"old": api.deps.Cap(1, 1), "busy": api.deps.Cap(1, 1)})
         _assert_not_degraded(client, client.post("/check", json={"text": "hi"}))
-    assert list(hits) == ["busy", "testclient"]
+    assert list(clients) == ["busy", "testclient"]
 
 
 def test_default_caps_come_from_config(env: pytest.MonkeyPatch) -> None:

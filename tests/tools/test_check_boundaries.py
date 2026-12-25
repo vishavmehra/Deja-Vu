@@ -59,3 +59,21 @@ def test_allowed_imports_and_hidden_scripts(tmp_path: Path) -> None:
         },
     )
     assert violations(root) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "memory_get_all",
+        "conversation_get",
+        "conversation_update",
+        "selflearning_status",
+        "selflearning_query_log",
+        "selflearning_shortfalls",
+        "selflearning_verify",
+        "knowledgebase_document_status",
+    ],
+)
+def test_every_adapter_tool_name_is_guarded(tmp_path: Path, name: str) -> None:
+    root = _tree(tmp_path, {"orchestrate/a.py": f"TOOL = '{name}'\n"})
+    assert violations(root) == [f"MEKO orchestrate/a.py:1: names {name}"]

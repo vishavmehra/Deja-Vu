@@ -172,3 +172,7 @@ def test_timeout_and_spent_budget_raise_meko_error():
     assert raised.value.code == "timeout"
     with client.bounded(0), pytest.raises(MekoError, match="out of time"):
         client.call("t", {})
+    with client.bounded(0), pytest.raises(MekoError, match="out of time"):
+        client.rest("GET", "/datapacks")
+    assert client.calls == {"t": 1}  # calls refused unsent are not counted
+    assert sum(client.purpose_calls.values()) == 1

@@ -29,9 +29,10 @@ MEKO_CLIENTS = (
 CORE_ALLOWED = sys.stdlib_module_names | {"core", "numpy"}
 # Grouped so this source file does not itself match the tool-name searches.
 TOOL_PATTERN = (
-    r"\b(context_(search)|memory_(add|search|get_by_id|promote)"
-    r"|conversation_(create|add_message|list)|artifact_(put|get)"
-    r"|knowledgebase_(upload_document|search)|datapack_[a-z]+)\b|mcp\.mekodata\.ai"
+    r"\b(context_(search)|memory_(add|search|get_by_id|get_all|promote)"
+    r"|conversation_(create|add_message|list|get|update)|artifact_(put|get)"
+    r"|knowledgebase_(upload_document|document_status|search)"
+    r"|selflearning_(status|query_log|shortfalls|verify)|datapack_[a-z]+)\b|mcp\.mekodata\.ai"
 )
 _TOOL_TEXT = re.compile(TOOL_PATTERN)
 _SKIP = {"__pycache__", "node_modules", ".venv"}

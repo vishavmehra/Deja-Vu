@@ -10,11 +10,11 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
-from bench.experiments import make_row, missing_mass_difference, paired_difference
-from bench.metrics import MEAN_SEED, Row, bootstrap
+from bench.compare import missing_mass_difference, paired_difference
+from bench.metrics import MEAN_SEED, Row, bootstrap, make_row
 
 
 def _path(out_dir: Path, condition: str, seed: int, sessions: int | str) -> Path:
@@ -125,5 +125,6 @@ def aggregate(
     for other in ("shared_off", "uniform"):
         if {"shared_on", other} <= set(finals):
             name = f"shared_on-minus-{other}"
-            rows += paired_difference(finals["shared_on"], finals[other], run_id, MEAN_SEED, name)
+            diff = paired_difference(finals["shared_on"], finals[other], run_id, MEAN_SEED, name)
+            rows += [replace(r, condition=f"{name};mean of seeds {listed}") for r in diff]
     return rows

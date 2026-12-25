@@ -16,7 +16,10 @@ from core import config
 from core.types import Move
 
 MEAN_SEED = -1  # `seed` of a row that averages several seeds
+CALIB_PREFIX = "split=calib;"  # starts the condition of every calibration-split row
 TOKENISER = "regex-word-punct"  # one tokeniser for every retrieved-text count (section 6.2)
+TRUTH_NOTE = "truth is tagger-labelled, simulated, self-authored scripts"
+_SHARES = ("next_top1", "next_top3", "detection_rate", "false_alarm_rate")
 
 # (family_id, current turn text, current top move or None) -> moves, most likely first
 Predictor = Callable[[str, str, Move | None], Sequence[Move]]
@@ -29,6 +32,39 @@ class Row(BenchmarkRow):
     metric: str
     value: float
     source: Literal["real", "simulated"]
+
+
+def make_row(
+    run_id: str,
+    seed: int,
+    condition: str,
+    metric: str,
+    value: float,
+    n: int,
+    low: float | None = None,
+    high: float | None = None,
+    source: str = "simulated",
+) -> Row:
+    """A row. Without bounds the value is a plain count, so the interval has zero width."""
+    return Row(
+        run_id=run_id, seed=seed, condition=condition, metric=metric, value=float(value), n=n,
+        ci_low=float(value if low is None else low),
+        ci_high=float(value if high is None else high), source=source,
+    )  # fmt: skip
+
+
+def shown(row: Row) -> str:
+    """The value as text: "7 of 12" for a share over few cases, three decimals otherwise.
+
+    No false alarms is always a count, so "0.000" is never written (section 7.3).
+    """
+    name = row.metric.partition("@")[0]
+    count = row.value * row.n
+    share = name in _SHARES and "-minus-" not in row.condition and abs(count - round(count)) < 1e-6
+    none_seen = name == "false_alarm_rate" and row.value == 0
+    if share and row.n and (row.n < config.BENCH_SMALL_N or none_seen):
+        return f"{round(count)} of {row.n}"
+    return f"{row.value:.3f}"
 
 
 @dataclass(frozen=True)

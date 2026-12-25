@@ -41,16 +41,16 @@ from api.deps import (
     BodyLimit,
     GlobalCap,
     RateLimited,
-    rate_limit,
+    SecurityHeaders,
+    console_key,
     require_console_key,
     store_of,
+    take_check,
 )
-from api.schemas import DEFAULT_LANG, LANGS, CheckRequest, CheckResponse
-from core import replies
+from api.schemas import DEFAULT_LANG, LANGS, CheckRequest, CheckResponse, page_of
+from core import config, replies
 from core.taxonomy import MOVES
 from core.types import to_dict
-
-PAGE_SIZE = 25
 
 log = logging.getLogger(__name__)
 _flush_lock = threading.Lock()  # the live store's flush is not safe to run twice at once
@@ -59,28 +59,36 @@ console = APIRouter(dependencies=[Depends(require_console_key)])
 SharedStore = Annotated[Store, Depends(store_of)]
 
 
-@public.post("/check", response_model=CheckResponse, dependencies=[Depends(rate_limit)])
+@public.post("/check", response_model=CheckResponse)
 def post_check(
     body: CheckRequest, request: Request, background: BackgroundTasks, store: SharedStore
 ) -> CheckResponse:
-    if not request.app.state.cap.take():  # before anything that touches the store
+    if not take_check(request):  # before anything that touches the store
         raise RateLimited(body.model_dump())
     check_id = secrets.token_urlsafe(16)  # unguessable, so deliberately not seeded
+    now = datetime.now(UTC).isoformat()
     try:
-        with store.purpose("check"):
-            store.refresh()  # if it fails, answer no-match rather than judge on stale memory
+        # Refresh included (B-32).
+        with store.purpose("check"), store.deadline(config.CHECK_STORE_BUDGET_S):
+            try:
+                store.refresh()  # if it fails, answer no-match rather than judge on stale memory
+            except Exception as error:
+                # flow 12.1: a degraded check is recorded. `check` does this for its own failures.
+                checker.trace_degraded(store, check_id, type(error).__name__, body.money_moved, now)
+                raise
             reply, check_id = check(
                 body.text,
                 body.lang,
                 store,
                 check_id=check_id,
                 money_moved=body.money_moved,
-                now=datetime.now(UTC).isoformat(),
+                now=now,
             )
     except Exception as error:
         # The type only: an exception message can quote the forwarded text.
         log.warning("check %s failed: %s", check_id, type(error).__name__)
-        reply = replies.reply("no_match", None, [], body.lang, body.money_moved)
+        lang = body.lang or checker.forward_lang(body.text)
+        reply = replies.reply("no_match", None, [], lang, body.money_moved)
     background.add_task(_save, store, check_id)  # runs after the reply has been sent
     return CheckResponse(reply=reply, check_id=check_id)
 
@@ -148,17 +156,19 @@ def _mass_fields(rows: list[BenchmarkRow], family_id: str) -> dict[str, Any]:
 
 
 @console.get("/families")
-def get_families(store: SharedStore) -> list[dict[str, Any]]:
+def get_families(store: SharedStore, page: Annotated[int, Query(ge=1)] = 1) -> dict[str, Any]:
     with _console_read(store):
         rows = store.list_benchmark_rows(source="simulated")  # never mixed with real (I-8)
-        return [
+        body = page_of(store.list_families(), page, config.API_PAGE_SIZE)
+        body["items"] = [  # sessions are read for the families on this page only
             {
                 **to_dict(f),
                 "sessions": len(store.list_conversations(family=f.family_id)),
                 **_mass_fields(rows, f.family_id),
             }
-            for f in store.list_families()
+            for f in body["items"]
         ]
+        return body
 
 
 @console.get("/families/{family_id}/graph")
@@ -186,12 +196,9 @@ def get_memory(
 ) -> dict[str, Any]:
     with _console_read(store):
         rows = store.list_observations(family=family, status=status)
-        start = (page - 1) * PAGE_SIZE
-        return {
-            "items": [to_dict(o) for o in rows[start : start + PAGE_SIZE]],
-            "page": page,
-            "pages": max(1, -(-len(rows) // PAGE_SIZE)),
-        }
+        body = page_of(rows, page, config.API_PAGE_SIZE)
+        body["items"] = [to_dict(o) for o in body["items"]]
+        return body
 
 
 @console.get("/bench/latest")
@@ -228,15 +235,23 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     with app.state.store.purpose("check"):
         _warm_up("store", app.state.store.warm)
     _warm_up("tagger", lambda: checker.get_tagger().tag_many(["warm"]))
-    app.state.hits = {}
+    app.state.clients = {}
+    app.state.key_fails = {}
     app.state.cap = GlobalCap()
+    if console_key() is None:  # never the key itself
+        log.warning(
+            "console routes are off: DV_CONSOLE_KEY is unset or under %d characters",
+            config.MIN_CONSOLE_KEY_CHARS,
+        )
     yield
 
 
 def _refused(body: object, status: int, code: str) -> JSONResponse:
     """A refused check still ends in the fixed no-match reply, never in silence."""
     fields = body if isinstance(body, dict) else {}
-    lang = fields.get("lang") if fields.get("lang") in LANGS else DEFAULT_LANG
+    lang, text = fields.get("lang"), fields.get("text")
+    if lang not in LANGS:  # the language of the forward, when the body got far enough to have it
+        lang = checker.forward_lang(text) if isinstance(text, str) else DEFAULT_LANG
     reply = replies.reply("no_match", None, [], lang, fields.get("money_moved") is True)
     return JSONResponse({"reply": reply, "code": code}, status_code=status)
 
@@ -285,6 +300,7 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "X-Console-Key"],
     )
+    app.add_middleware(SecurityHeaders)  # added last, so it covers preflights and refusals too
     app.include_router(public)
     app.include_router(console)
     return app

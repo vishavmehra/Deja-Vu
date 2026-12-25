@@ -7,6 +7,7 @@ store it refuses.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from adapters.llm.base import LLM
@@ -38,8 +39,23 @@ SAMPLE_PREFIX = "sample_"  # the fake scripts shipped so that a clone can run a 
 
 def refuse_sample_scripts(scripts: Sequence) -> None:
     """Sample scripts are stand-ins: a figure made with them would not be a result."""
-    if any(s.script_id.startswith(SAMPLE_PREFIX) for s in scripts):
+    if any(s.sample or s.script_id.startswith(SAMPLE_PREFIX) for s in scripts):
         raise SystemExit(
             "refused: sample scripts (ids starting 'sample_') are loaded; they are fake "
             "stand-ins and may never produce a benchmark number"
+        )
+
+
+# The runner forces a run tag starting "sample" on sample runs: it sits in the assignment id
+# `as:s<seed>-sample...-r<n>:<decoy>` and so in the session and scammer ids built from it.
+_SAMPLE_RUN = re.compile(r"(?<![A-Za-z0-9])s-?\d+-sample-")
+
+
+def refuse_sample_sessions(sessions: Sequence, assignments: Sequence = ()) -> None:
+    """A store once filled from sample scripts may never produce a figure (B-34)."""
+    ids = [i for s in sessions for i in (s.session_id, s.scammer_id, s.assign_id)]
+    ids += [a.assign_id for a in assignments]
+    if any(i and _SAMPLE_RUN.search(i) for i in ids):
+        raise SystemExit(
+            "refused: the store holds sessions made from sample scripts; no figure is reported"
         )

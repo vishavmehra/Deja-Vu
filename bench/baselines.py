@@ -15,13 +15,12 @@ import numpy as np
 
 from adapters.llm.base import LLM, LLMError
 from bench.metrics import Predictor, count_tokens
+from core import config
 from core._chain import top_move
 from core.taxonomy import MOVES
 from core.types import Session
 from tagger.normalise import normalise
 
-POOLED_NEIGHBOURS = 10  # turns whose successors vote
-RAW_TRANSCRIPTS = 3  # transcripts placed in front of the model
 RAW_PROMPT_ID = "PR-baseline-raw v1"  # docs/prompts.md 5.3
 
 # Same meanings as core/taxonomy.py, spelled out for the model.
@@ -81,7 +80,7 @@ def pooled(sessions: Sequence[Session], encoder: object) -> Predictor:
         votes = dict.fromkeys(MOVES, 0.0)
         if matrix is not None:
             similarity = matrix @ _unit(encoder.encode([normalise(text)]))[0]
-            for i in np.argsort(-similarity, kind="stable")[:POOLED_NEIGHBOURS]:
+            for i in np.argsort(-similarity, kind="stable")[: config.BENCH_POOLED_NEIGHBOURS]:
                 votes[labels[i]] += float(similarity[i])
         return sorted(MOVES, key=lambda m: -votes[m])
 
@@ -124,7 +123,7 @@ class RawLLM:
 
     def predict(self, family: str, text: str, top: str | None) -> list[str]:
         similarity = self.matrix @ _unit(self.encoder.encode([normalise(text)]))[0]
-        near = np.argsort(-similarity, kind="stable")[:RAW_TRANSCRIPTS]
+        near = np.argsort(-similarity, kind="stable")[: config.BENCH_RAW_TRANSCRIPTS]
         context = "\n---\n".join(self.docs[i] for i in near)
         moves = "; ".join(f"{m} ({d})" for m, d in MOVE_DEFS.items())
         prompt = (

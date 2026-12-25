@@ -1,19 +1,14 @@
-"""Sentences of one long turn. Pure: no I/O.
+"""Sentences and clauses of one long turn. Pure: no I/O.
 
 A forward pasted as one message stays one turn, but one sentence embedding dilutes several
-moves packed into it. The tagger therefore also tags each sentence and keeps the highest
-probability per move (tagger/model.py).
+moves packed into it. The tagger therefore also tags each sentence, and each comma clause
+of a sentence, and keeps the highest probability per move (tagger/model.py).
 """
 
 import re
 from typing import Final
 
-# A turn up to this many characters is tagged whole only. About one long chat sentence;
-# chosen by hand, not tuned.
-LONG_TURN_CHARS: Final = 80
-# Most sentences tagged on top of the whole turns in one call, so that a huge forward cannot
-# multiply the encoding work. Later sentences are then seen only inside their whole turn.
-MAX_EXTRA_SENTENCES: Final = 64
+from core import config
 
 # A full stop after one of these does not end a sentence.
 _ABBREVIATIONS: Final = frozenset(
@@ -52,9 +47,28 @@ def sentences(text: str) -> list[str]:
     return out
 
 
-def segments(text: str) -> list[str]:
-    """What to tag for one turn: the whole text, plus its sentences when it is long."""
-    if len(text) <= LONG_TURN_CHARS:
-        return [text]
+# A comma or semicolon before a space; "2,50,000" stays whole.
+_CLAUSE_END: Final = re.compile(r"(?<=[,;])[ \t]+")
+
+
+def clauses(sentence: str) -> list[str]:
+    """The comma clauses of one sentence; none when it cannot be divided."""
+    pieces = _CLAUSE_END.split(sentence)
+    if len(pieces) < 2:
+        return []
+    return [p for p in pieces if len(p.split()) >= config.TAGGER_MIN_CLAUSE_WORDS]
+
+
+def tiers(text: str) -> tuple[list[str], list[str]]:
+    """The sentences and the clauses of a long turn, on top of the whole text."""
+    if len(text) <= config.TAGGER_LONG_TURN_CHARS:
+        return [], []
     parts = sentences(text)
-    return [text, *parts] if len(parts) > 1 else [text]
+    fine = [c for part in parts for c in clauses(part)]
+    return (parts if len(parts) > 1 else []), fine
+
+
+def segments(text: str) -> list[str]:
+    """Everything to tag for one turn: the whole text, its sentences, then their clauses."""
+    coarse, fine = tiers(text)
+    return [text, *coarse, *fine]

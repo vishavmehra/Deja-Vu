@@ -1,6 +1,6 @@
 // Read-only client. Every request here is a GET.
 import { API_BASE, USE_MOCK } from "../shared/env";
-import type { Bench, Family, FamilyGraph, MemoryPage, Status, Trace } from "./types";
+import type { Bench, Family, FamilyGraph, MemoryPage, Page, Status, Trace } from "./types";
 
 // The key is typed in by the operator and kept for the tab only. It is never a VITE_
 // variable, because those are written into the built JavaScript (docs/env.template.md).
@@ -57,7 +57,18 @@ async function get<T>(path: string, sample: (m: typeof import("./mock")) => T | 
 const enc = encodeURIComponent;
 
 export const getTrace = (id: string) => get<Trace>(`/check/${enc(id)}/trace`, (m) => m.trace(id));
-export const getFamilies = () => get<Family[]>("/families", (m) => m.families);
+export const getFamilies = (page: number) => get<Page<Family>>(`/families?page=${page}`, (m) => m.familyPage(page));
+
+/** Every family, for the pickers. One request per page of 25. */
+export async function getAllFamilies() {
+  const all: Family[] = [];
+  for (let page = 1, pages = 1; page <= pages; page++) {
+    const data = await getFamilies(page);
+    all.push(...data.items);
+    pages = data.pages;
+  }
+  return all;
+}
 export const getGraph = (id: string) => get<FamilyGraph>(`/families/${enc(id)}/graph`, (m) => m.graph(id));
 export const getBench = () => get<Bench>("/bench/latest", (m) => m.bench);
 

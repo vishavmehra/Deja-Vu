@@ -12,6 +12,11 @@ export const families: Family[] = [
   { ...family("fam_investment", "Investment group (sample)", "investment", 17), missing_mass: 0.41, missing_mass_scope: "family" },
 ];
 
+const paged = <T>(rows: T[], page: number) =>
+  ({ items: rows.slice((page - 1) * 25, page * 25), page, pages: Math.max(1, Math.ceil(rows.length / 25)) });
+
+export const familyPage = (page: number) => paged(families, page);
+
 type SampleEdge = Pick<Edge, "from_move" | "to_move" | "response_class" | "count" | "shared_count">;
 
 const e = (from_move: Move, to_move: Move, response_class: ResponseClass, count: number, shared_count: number): SampleEdge =>
@@ -74,7 +79,7 @@ const observations: Observation[] = Object.entries(edges).flatMap(([family_id, l
 
 export function memory(family: string, status: Status | "", page: number): MemoryPage {
   const rows = observations.filter((o) => (!family || o.family_id === family) && (!status || o.status === status));
-  return { items: rows.slice((page - 1) * 25, page * 25), page, pages: Math.max(1, Math.ceil(rows.length / 25)) };
+  return paged(rows, page);
 }
 
 /** `sample-check` is the auditor's explanation, `sample-check-raw` the checker's own trace. */

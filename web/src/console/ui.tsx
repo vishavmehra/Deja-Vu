@@ -65,6 +65,21 @@ export function View<T>({ title, intro, load, controls, notFound, footer, simula
   );
 }
 
+/** Previous and next. Keep it mounted while a page loads: it holds the last known page count. */
+export function Pager({ page, latest, onPage }: { page: number; latest?: number; onPage: (page: number) => void }) {
+  const [pages, setPages] = useState(1);
+  if (latest !== undefined && latest !== pages) setPages(latest);
+  const first = page <= 1;
+  const last = page >= pages;
+  return (
+    <nav className="controls" aria-label="Pages">
+      <button type="button" aria-disabled={first} onClick={() => !first && onPage(page - 1)}>Previous</button>
+      <span role="status">Page {page} of {pages}</span>
+      <button type="button" aria-disabled={last} onClick={() => !last && onPage(page + 1)}>Next</button>
+    </nav>
+  );
+}
+
 export function Table({ caption, head, rows, empty }: {
   caption: string;
   head: string[];

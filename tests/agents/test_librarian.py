@@ -1,7 +1,9 @@
+import inspect
 import json
 
 from adapters.meko.fake import FakeStore
 from adapters.meko.records import EdgeRow
+from adapters.meko.store import Store
 from agents import librarian
 from core.types import Observation, Session, Turn
 
@@ -31,6 +33,34 @@ def learn(store, obs_id, decoy, source, dest):
 def latest(store):
     row = store.list_graph_versions(FAMILY)[-1]
     return row.version, json.loads(store.get_artifact(row.artifact_hash))
+
+
+def record_writers(store):
+    """The agent_id of every store write made from here on, by method name."""
+    seen = []
+
+    def wrap(name, method):
+        def spy(*args, **kwargs):
+            bound = inspect.signature(method).bind(*args, **kwargs)
+            seen.append((name, bound.arguments["agent_id"]))
+            return method(*args, **kwargs)
+
+        return spy
+
+    for name, declared in vars(Store).items():
+        if not name.startswith("search") and callable(declared):
+            if "agent_id" in inspect.signature(declared).parameters:
+                setattr(store, name, wrap(name, getattr(store, name)))
+    return seen
+
+
+def test_every_write_carries_the_librarians_agent_id() -> None:
+    store = FakeStore()
+    learn(store, "o1", "decoy_01", "mv_isolate", "mv_payment")
+    seen = record_writers(store)
+    librarian.run(store, now=NOW)
+    assert {"put_artifact", "add_graph_version", "write_trace"} <= {name for name, _ in seen}
+    assert {agent for _, agent in seen} == {"librarian"}
 
 
 def test_versions_follow_shared_memory():
@@ -91,3 +121,53 @@ def test_playbook_holds_no_raw_entity_value_or_chat_text():
     store.promote(["e1"], "verifier")
     librarian.run(store, now=NOW)
     assert "payhere" not in json.dumps(latest(store)[1])
+
+
+class _ExpiringStore(FakeStore):
+    """Artifacts can expire; reads are recorded (each one restarts Meko's clock, U-06)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list[str] = []
+
+    def get_artifact(self, artifact_hash: str) -> bytes:
+        self.reads.append(artifact_hash)
+        return super().get_artifact(artifact_hash)
+
+    def expire(self, artifact_hash: str) -> None:
+        del self._artifacts[artifact_hash]
+
+
+def test_every_run_reads_every_version_and_restores_an_expired_latest() -> None:
+    store = _ExpiringStore()
+    learn(store, "o1", "decoy_01", "mv_isolate", "mv_payment")
+    librarian.run(store, now=NOW)
+    learn(store, "o2", "decoy_02", "mv_payment", "mv_urgency")
+    librarian.run(store, now=NOW)
+    hashes = [r.artifact_hash for r in store.list_graph_versions(FAMILY)]
+
+    store.reads.clear()
+    assert librarian.run(store, now=NOW) == {}
+    assert set(store.reads) == set(hashes)
+
+    store.expire(hashes[-1])
+    assert librarian.run(store, now=NOW) == {}
+    assert latest(store)[0] == 2  # same bytes put back, so the row's hash resolves again
+
+
+def test_expired_version_that_cannot_be_rebuilt_waits_for_new_shared_memory() -> None:
+    store = _ExpiringStore()
+    learn(store, "o1", "decoy_01", "mv_isolate", "mv_payment")
+    librarian.run(store, now=NOW)
+    store.expire(store.list_graph_versions(FAMILY)[-1].artifact_hash)
+    # a private edge elsewhere moves the predictions, not this family's shared memory
+    store.upsert_edge(
+        EdgeRow("fam_other", "mv_isolate", "mv_install", "rc_comply", shared_count=3),
+        "x",
+        "verifier",
+    )
+    assert librarian.run(store, now=NOW) == {}
+    assert len(store.list_graph_versions(FAMILY)) == 1
+
+    learn(store, "o2", "decoy_02", "mv_payment", "mv_urgency")
+    assert librarian.run(store, now=NOW) == {FAMILY: 2}

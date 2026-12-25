@@ -74,7 +74,7 @@ th { color: var(--muted); font-weight: 600; }
 .line.private { height: 7px; border-top-width: 2px; border-bottom: 2px solid var(--line-strong); }
 .line.gap { border-top: 2px dashed var(--line-strong); }
 .line.new { border-color: var(--new); }
-.graph { display: block; width: 100%; max-width: 52rem; height: auto; margin: 0 auto; }
+.graph { display: block; width: 100%; min-width: 44rem; max-width: 52rem; height: auto; margin: 0 auto; }
 .edge { fill: none; stroke: var(--line-strong); }
 .edge.new { stroke: var(--new); }
 .edge.core { stroke: var(--bg); }
@@ -89,6 +89,7 @@ th { color: var(--muted); font-weight: 600; }
 .node.idle text { fill: var(--muted); }
 
 figure { margin: 0; max-width: 46rem; }
+.chart-title { margin: 0.5rem 0; color: var(--muted); font-size: 0.875rem; }
 figure svg[role="img"] { display: block; width: 100%; height: auto; }
 .axis line { stroke: var(--line); }
 .axis text { fill: var(--muted); font-size: 12px; }
@@ -105,6 +106,9 @@ figure svg[role="img"] { display: block; width: 100%; height: auto; }
 .bar { height: 0.6rem; border: 1px solid var(--line-strong); }
 .seen { height: 100%; background: var(--line-strong); }
 /* The chart scales down with the page; keep its axis text readable on a phone. */
+@media (max-width: 45rem) {
+  .axis text { font-size: 17px; }
+}
 @media (max-width: 30rem) {
   .axis text { font-size: 22px; }
 }

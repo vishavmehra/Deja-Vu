@@ -109,8 +109,11 @@ class Store(ABC):
 
     @abstractmethod
     def upsert_edge(self, delta: EdgeRow, key: str, agent_id: str) -> None:
-        """Add delta's three counts to the edge, once per (edge, key).
-        Key by session_id (counts) or obs_id (shared_count), and sum repeats before calling."""
+        """Add delta's three counts to the edge, once per (edge, key); sum repeats first.
+
+        Keys: the session_id for `count` and `weighted_count`; `shared:<session_id>` for a +1
+        to `shared_count`, and `retract:<session_id>` with a negative delta when a promoted
+        observation is quarantined. A count never goes below zero."""
 
     @abstractmethod
     def list_edges(self, family: str | None = None) -> list[EdgeRow]: ...
@@ -201,8 +204,19 @@ class Store(ABC):
         and each agent step (technical-doc 7.4, architecture 8.4)."""
         return None
 
+    def deadline(self, seconds: float) -> AbstractContextManager[None]:
+        """One time limit around everything this thread asks of the store inside the block.
+        Remote calls share it and are not retried; running out raises `MekoError`. Limits set
+        inside (`refresh`, `search`) can only shorten it. No-op for a store with no remote calls.
+        """
+        return nullcontext()
+
     def call_counts(self) -> dict[str, int]:
         """Remote calls made so far, by tool."""
+        return {}
+
+    def skipped_counts(self) -> dict[str, int]:
+        """Stored records refused on load (bad data, unknown move name), by kind."""
         return {}
 
     def purpose(self, name: str) -> AbstractContextManager[None]:

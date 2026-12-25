@@ -3,8 +3,12 @@
 Run: python -m tools.review_checks [--base main]
 Each check prints PASS (nothing found) or REVIEW followed by what was found. Exit 1 if
 any needs review. It only reads git; it changes nothing. Searches name their folders, so
-sim/scripts and data/ are never searched (checklist 1.2). The secret search prints file
+sim/scripts and data/ are never searched (checklist 1.2). The secret searches print file
 names only, never the matching line.
+
+D-13 is narrower than the checklist's pattern, which also matches the ordinary word
+"scripts": it looks for the sim/scripts path, however it is spelled, and for the simulator's
+loader being used by code an agent can reach.
 
 Not here: ruff and pytest (A-5), the items a person has to read, and F-2
 (python -m tools.hash_manifest).
@@ -13,6 +17,7 @@ Not here: ruff and pytest (A-5), the items a person has to read, and F-2
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +32,20 @@ PROTECTED = (
     ".gitignore", "LICENSE",
 )  # fmt: skip
 PRIVATE = ("docs", "data", "scratch", "sim/scripts", ".env", "CLAUDE.md")
+KEY_PATTERN = r"mko_tkn_[A-Za-z0-9]|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}"
+# `sim/scripts`, `sim\\scripts`, `sim.scripts`, `"sim", "scripts"`, `"sim" / "scripts"`.
+SCRIPTS_PATH = (
+    r"""sim[./\\]+scripts|["']sim["'][[:space:]]*[,/+][[:space:]]*["']scripts"""
+    r"|from sim import .*scripts"
+)
+SCRIPTS_LOADER = r"load_scripts|DEFAULT_SCRIPTS_DIR"
+# Checklist command A-6, with its bare "skip" narrowed: it also matched `# fmt: skip` and
+# any name holding "skipped".
+_WEAKENING = re.compile(
+    r"^-(?!--).*assert"
+    r"|^\+(?!\+\+).*(pytest\.(mark\.)?(skip|skipif|xfail|importorskip)\b|unittest\.skip)"
+)
+MAX_LINES = 40  # printed per check; the rest is counted, never silently dropped
 
 
 def _grep(pattern: str, *paths: str, flags: str = "-nE") -> list[str]:
@@ -41,9 +60,7 @@ def checks(base: str) -> list[tuple[str, list[str]]]:
         ("A-4 protected files, committed", ["diff", "--stat", since, "--", *PROTECTED]),
         ("A-4 protected files, working tree", ["status", "--short", "--", *PROTECTED]),
         ("B-4 config.py (never inside PROTECTED)", ["diff", since, "--", "core/config.py"]),
-        ("A-6 removed asserts or new skips", [
-            "diff", "-G", r"assert|skip|xfail", "--stat", since, "--", "tests",
-        ]),
+        ("A-6 removed asserts or new skips", ["diff", since, "--", "tests"]),
         ("A-6 deleted tests", ["diff", "--stat", "--diff-filter=D", since, "--", "tests"]),
         ("A-7 package manifests", ["diff", since, "--", "pyproject.toml", "web/package.json"]),
         ("A-8 global random", _grep(
@@ -83,16 +100,22 @@ def checks(base: str) -> list[tuple[str, list[str]]]:
             "core", "tagger", "agents", "api", "bench", "sim", "adapters/meko",
         )),
         ("D-9 possible key (file names only)", _grep(
-            r"mko_tkn_[A-Za-z0-9]|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}",
+            KEY_PATTERN,
             "core", "tagger", "adapters", "agents", "api", "bench", "web", "tests",
             flags="-lE",
         )),
         ("D-11 promote() outside the verifier", [
             *_grep(r"\.promote\(", "agents", "api", "bench", "sim"), ":!agents/verifier.py",
         ]),
-        ("D-13 hidden scripts referenced outside sim/", _grep(
-            r"sim[/.]scripts|[^a-z_]scripts[^a-z_]",
-            "core", "tagger", "agents", "api", "bench", "adapters",
+        ("D-13 hidden scripts path outside sim/", _grep(
+            SCRIPTS_PATH,
+            "core", "tagger", "agents", "agents_support", "orchestrate", "api", "bench",
+            "adapters",
+        )),
+        # bench/ and orchestrate/ load scripts through the simulator by design.
+        ("D-13 script loader reachable by agents", _grep(
+            SCRIPTS_LOADER,
+            "core", "tagger", "agents", "agents_support", "api", "adapters",
         )),
         # Split so this file does not match its own search.
         ("F-1 frozen split outside bench/", _grep(
@@ -100,7 +123,31 @@ def checks(base: str) -> list[tuple[str, list[str]]]:
         )),
         ("G-3 tracked Markdown", ["ls-files", "*.md", ":!README.md"]),
         ("G-4 tracked private paths", ["ls-files", "--", *PRIVATE]),
+        ("G-5 private paths or Markdown in history", [
+            "log", "--all", "--name-only", "--format=", "--", *PRIVATE, "*.md", ":!README.md",
+        ]),
+        ("G-6 possible key in history (commit and file names only)", [
+            "log", "--all", "--name-only", "--format=%h", "-G", KEY_PATTERN,
+        ]),
     ]  # fmt: skip
+
+
+def weakened(diff: str) -> str:
+    """The removed asserts and added skips of a diff, each with its file."""
+    found, name = [], "?"
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            name = line.rpartition(" b/")[2]
+        elif _WEAKENING.search(line):
+            found.append(f"{name}: {line}")
+    return "\n".join(found)
+
+
+def shown(found: str) -> list[str]:
+    lines = found.splitlines()
+    if len(lines) <= MAX_LINES:
+        return lines
+    return [*lines[:MAX_LINES], f"... {len(lines) - MAX_LINES} more lines not shown"]
 
 
 def run(git_args: list[str], root: Path = ROOT) -> str:
@@ -122,10 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     review = 0
     for name, git_args in checks(base):
         found = run(git_args)
+        if name.startswith("A-6 removed") and not found.startswith("git failed"):
+            found = weakened(found)
         review += bool(found)
         print(f"{'REVIEW' if found else 'PASS  '} {name}")
         if found:
-            print("\n".join(f"    {line}" for line in found.splitlines()[:40]))
+            print("\n".join(f"    {line}" for line in shown(found)))
     print(f"{review} to review")
     return 1 if review else 0
 

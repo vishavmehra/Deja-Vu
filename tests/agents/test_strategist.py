@@ -10,6 +10,7 @@ from adapters.meko.fake import FakeStore
 from adapters.meko.records import EdgeRow, LearningGap
 from adapters.meko.store import MekoError
 from agents import strategist
+from core import coverage
 from core.taxonomy import FAMILIES, MOVES, RESPONSE_CLASSES
 
 DECOYS = [f"decoy_{i:02d}" for i in range(1, 7)]
@@ -150,3 +151,60 @@ def test_without_usable_gaps_the_edge_table_decides(report: dict | Exception | N
         assert row["move"] != "mv_threat"
         assert 0 < row["propensity"] <= 1
         assert "Meko" not in row["reason"]
+
+
+def _frequencies(store: FakeStore, seeds: int) -> dict[tuple, tuple[float, float]]:
+    """arm -> (share of seeded rounds that chose it, mean propensity logged for it)."""
+    logged: dict[tuple, list[float]] = {}
+    for seed in range(seeds):
+        # a new decoy each time, so no persona history changes the allowed arms
+        [row] = _run(
+            store,
+            seed=seed,
+            round_id=f"p{seed}",
+            n_assignments=1,
+            decoy_ids=[f"decoy_{seed}"],
+            families=[FAMILIES[0]],
+        )["assignments"]
+        logged.setdefault((row["move"], row["response_class"]), []).append(row["propensity"])
+    return {arm: (len(p) / seeds, sum(p) / len(p)) for arm, p in logged.items()}
+
+
+def _wear(store: FakeStore, keep: dict[tuple, int]) -> None:
+    """Every arm is seen 500 times with nothing new, except those in `keep` (times seen)."""
+    for move, rc in coverage.ARMS:
+        count = keep.get((move, rc), 500)
+        if count:
+            store.upsert_edge(
+                EdgeRow(FAMILIES[0], move, "mv_payment", rc, count=count), "s1", "cartographer"
+            )
+
+
+def test_logged_propensity_is_the_true_choice_probability() -> None:
+    # Posteriors Beta(2,1), Beta(1,1), Beta(1,1): the chance of being largest is 1/2, 1/4, 1/4.
+    truth = {
+        ("mv_threat", "rc_question"): 0.5,
+        ("mv_urgency", "rc_stall"): 0.25,
+        ("mv_reward", "rc_verify"): 0.25,
+    }
+    store = FakeStore()
+    _wear(store, dict(zip(truth, (1, 0, 0), strict=True)))
+    found = _frequencies(store, 300)
+    assert set(found) == set(truth)
+    for arm, p in truth.items():
+        share, mean_logged = found[arm]
+        assert share == pytest.approx(p, abs=0.08)
+        assert mean_logged == pytest.approx(p, abs=0.02)
+
+
+def test_logged_propensity_stays_true_after_a_learning_gap_reset() -> None:
+    store = _GapStore({"todos": [{"query": "mv_threat"}]})  # its six arms go back to the prior
+    for move, rc in coverage.ARMS:
+        if move != "mv_threat":
+            edge = EdgeRow(FAMILIES[0], move, "mv_payment", rc, count=500)
+            store.upsert_edge(edge, "s1", "cartographer")
+    found = _frequencies(store, 300)
+    assert set(found) == {("mv_threat", rc) for rc in RESPONSE_CLASSES}
+    for share, mean_logged in found.values():
+        assert share == pytest.approx(1 / 6, abs=0.07)
+        assert mean_logged == pytest.approx(1 / 6, abs=0.02)

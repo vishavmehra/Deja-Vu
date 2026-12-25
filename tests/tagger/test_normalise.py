@@ -27,11 +27,28 @@ def test_romanised_hindi_becomes_devanagari(roman: str, deva: str) -> None:
         "Do not tell the main branch to pay me.",
         "Call me at 5.",
         "",
+        "hi",
+        "hi sir",
+        "ok do it",
+        "Hi, ho ho! Mat and band",
     ],
 )
 def test_english_is_unchanged(text: str) -> None:
     assert not is_romanised_hindi(text)
     assert normalise(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "hi sir, aapka parcel ruka hai",
+        "kisi ko mat batana",
+        "phone band mat karo",
+        "kya ho raha hai",
+    ],
+)
+def test_ambiguous_words_beside_sure_ones_are_still_hindi(text: str) -> None:
+    assert is_romanised_hindi(text)
 
 
 def test_one_sure_word_backed_by_ambiguous_ones_is_hindi() -> None:
@@ -46,11 +63,9 @@ def test_loanwords_stay_latin() -> None:
     )
 
 
-@pytest.mark.integration
+@pytest.mark.skipif(not HEAD_PATH.exists(), reason="no trained head; run python -m tagger.train")
 @pytest.mark.parametrize(("roman", "deva"), PAIRS)
 def test_paired_scripts_tag_alike(roman: str, deva: str) -> None:
-    if not HEAD_PATH.exists():
-        pytest.skip("no trained head; run python -m tagger.train")
     a, b = get_tagger().tag_many([roman, deva])
     for move in MOVES:
         assert abs(a[move] - b[move]) <= config.TAG_BILINGUAL_TOL, move

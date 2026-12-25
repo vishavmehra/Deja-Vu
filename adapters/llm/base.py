@@ -2,6 +2,10 @@
 
 `complete(prompt, schema) -> dict`. The adapter only transports: `prompt` may
 quote hostile scammer text and is sent unchanged, never interpreted.
+
+Each instance counts `requests`, `input_tokens` and `output_tokens`. Nothing is
+capped: no provider limit is known yet (U-09). The disk cache is off unless a
+caller passes `cache_dir` (performance.md 0.1: no yes is recorded for it).
 """
 
 import hashlib
@@ -13,12 +17,13 @@ from pathlib import Path
 
 import httpx
 
+from core import config
+
+# Opt-in only: LLM(cache_dir=CACHE_DIR), for exact reruns (env.template.md 2.7).
 CACHE_DIR = Path(__file__).resolve().parents[2] / "scratch" / "llm_cache"
-MAX_RETRIES = 4  # retries after a rate limit or transient server error
-BACKOFF_SECONDS = 2.0  # first wait; doubles each time
-MAX_WAIT_SECONDS = 60.0  # cap, also applied to a server's Retry-After
-TIMEOUT_SECONDS = 60.0
-RETRY_STATUS = {429, 500, 502, 503, 504, 529}
+# 408 and 5xx: https://aistudio.google.com/docs/troubleshooting; 529:
+# https://docs.tokenfactory.nebius.com/api-reference/inference/create-chat-completion
+RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
 CACHE_VERSION = 1  # schema_version of a cache file; any other version is ignored
 
 
@@ -26,8 +31,11 @@ class LLMError(Exception):
     """A call failed or the reply was unusable. Never carries keys or prompt text."""
 
 
-class _BadReply(LLMError):
+class BadReply(LLMError):
     """The provider answered, but not with the JSON asked for."""
+
+
+_BadReply = BadReply  # earlier private name
 
 
 class LLM:
@@ -35,12 +43,13 @@ class LLM:
 
     provider = ""
     needs_key = True
+    retry_status = RETRY_STATUS
 
     def __init__(
         self,
         model: str | None = None,
         *,
-        cache_dir: Path | None = CACHE_DIR,
+        cache_dir: Path | None = None,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -52,6 +61,7 @@ class LLM:
         if self.needs_key and not os.environ.get(f"{name}_API_KEY"):
             raise LLMError(f"{name}_API_KEY is not set")
         self.cache_dir = cache_dir
+        self.requests = 0  # HTTP attempts, retries included: each one spends quota
         self.input_tokens = 0  # live calls only; cache hits spend nothing
         self.output_tokens = 0
         self._client = client
@@ -65,25 +75,28 @@ class LLM:
                 entry = json.loads(path.read_text(encoding="utf-8"))
                 if entry["schema_version"] == CACHE_VERSION:
                     return self._check(json.dumps(entry["reply"]), schema)
-            except (OSError, ValueError, KeyError, TypeError, _BadReply):
+            except (OSError, ValueError, KeyError, TypeError, BadReply):
                 pass  # missing or damaged entry: call the provider
         try:
             result = self._check(self._generate(prompt, schema), schema)
-        except _BadReply:  # docs/prompts.md: reject and retry once
+        except BadReply:  # docs/prompts.md: reject and retry once
             result = self._check(self._generate(prompt, schema), schema)
         if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(f".{os.getpid()}.tmp")
             entry = {"schema_version": CACHE_VERSION, "reply": result}
-            tmp.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(path)
+            except OSError:
+                pass  # the reply is already paid for; a failed cache write must not lose it
         return result
 
     def _check(self, text: str, schema: dict) -> dict:
         """The validator, not the model, enforces the schema (docs/prompts.md rule 10)."""
         value = _validate(text, schema)
         if not _matches(value, schema):
-            raise _BadReply("reply does not match the schema")
+            raise BadReply("reply does not match the schema")
         return value
 
     def _cache_path(self, prompt: str, schema: dict) -> Path | None:
@@ -103,16 +116,17 @@ class LLM:
         try:
             text, tokens_in, tokens_out = self._parse(data)
         except (KeyError, IndexError, TypeError, AttributeError):
-            raise _BadReply(f"{self.provider}: unexpected response shape") from None
+            raise BadReply(f"{self.provider}: unexpected response shape") from None
         self.input_tokens += tokens_in
         self.output_tokens += tokens_out
         return text
 
     def _post(self, url: str, headers: dict, body: dict) -> object:
-        client = self._client or httpx.Client(timeout=TIMEOUT_SECONDS)
+        client = self._client or httpx.Client(timeout=config.LLM_TIMEOUT_SECONDS)
         try:
-            for attempt in range(MAX_RETRIES + 1):
-                wait = BACKOFF_SECONDS * 2**attempt
+            for attempt in range(config.LLM_MAX_RETRIES + 1):
+                wait = config.LLM_BACKOFF_SECONDS * 2**attempt
+                self.requests += 1
                 try:
                     response = client.post(url, headers=headers, json=body)
                 except httpx.TransportError as exc:
@@ -124,18 +138,22 @@ class LLM:
                         try:
                             return response.json()
                         except ValueError:
-                            raise _BadReply(f"{self.provider}: reply was not JSON") from None
+                            raise BadReply(f"{self.provider}: reply was not JSON") from None
+                    # Retry-After is documented by Meta and Nebius (see their modules), not
+                    # by https://aistudio.google.com/docs/rate-limits (read 2026-12-25).
                     # The body is left out on purpose: it can echo the key or the prompt.
                     error = f"HTTP {response.status_code}"
-                    if response.status_code not in RETRY_STATUS:
+                    if response.status_code not in self.retry_status:
                         raise LLMError(f"{self.provider}: {error}")
                     try:
                         wait = float(response.headers.get("retry-after", wait))
                     except ValueError:
                         pass  # an HTTP date: keep the computed wait
-                if attempt < MAX_RETRIES:
-                    self._sleep(min(max(wait, 0.0), MAX_WAIT_SECONDS))
-            raise LLMError(f"{self.provider}: gave up after {MAX_RETRIES} retries ({error})")
+                if attempt < config.LLM_MAX_RETRIES:
+                    self._sleep(min(max(wait, 0.0), config.LLM_MAX_WAIT_SECONDS))
+            raise LLMError(
+                f"{self.provider}: gave up after {config.LLM_MAX_RETRIES} retries ({error})"
+            )
         finally:
             if self._client is None:
                 client.close()
@@ -149,6 +167,9 @@ class LLM:
 
 class ChatCompletionsLLM(LLM):
     """Providers that speak the OpenAI-style chat completions shape."""
+
+    # Path, Bearer auth, request body, reply path and usage fields are confirmed
+    # per provider: the URLs are in meta.py and nebius.py.
 
     url = ""
 
@@ -166,7 +187,7 @@ class ChatCompletionsLLM(LLM):
     def _parse(self, data: dict) -> tuple[str, int, int]:
         usage = data.get("usage") or {}
         text = data["choices"][0]["message"]["content"]
-        return text, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        return text, usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
 
 
 _EMPTY = {"number": 0, "integer": 0, "boolean": False, "array": [], "object": {}, "null": None}
@@ -213,12 +234,12 @@ def _validate(text: str, schema: dict) -> dict:
     try:
         value = json.loads(text)
     except (ValueError, TypeError):
-        raise _BadReply("reply was not JSON") from None
+        raise BadReply("reply was not JSON") from None
     if not isinstance(value, dict):
-        raise _BadReply("reply was not a JSON object")
+        raise BadReply("reply was not a JSON object")
     missing = [key for key in schema.get("required", []) if key not in value]
     if missing:
-        raise _BadReply(f"reply is missing keys: {', '.join(missing)}")
+        raise BadReply(f"reply is missing keys: {', '.join(missing)}")
     return value
 
 
@@ -264,11 +285,10 @@ def get_llm(name: str | None = None, **kwargs: object) -> LLM:
     from adapters.llm.nebius import NebiusLLM
 
     providers = {"meta": MetaLLM, "nebius": NebiusLLM, "google": GoogleLLM, "fake": FakeLLM}
-    if not name:
-        name = os.environ.get("LLM_PROVIDER", "")
-        # env.template.md 2.5: the variable never picks the fake outside tests.
-        if name == "fake" and "PYTEST_CURRENT_TEST" not in os.environ:
-            providers.pop("fake")
+    name = name or os.environ.get("LLM_PROVIDER", "")
+    # env.template.md 2.5: the fake is never picked outside tests.
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        del providers["fake"]
     if name not in providers:
         raise LLMError(f"unknown LLM provider {name!r}: set LLM_PROVIDER to meta, nebius or google")
     return providers[name](**kwargs)

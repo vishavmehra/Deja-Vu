@@ -11,13 +11,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, get_args
 
-from adapters.meko._fake_tables import FakeTables, checked
+from adapters.meko._fake_tables import FakeTables, check_turn_moves, checked, validated
 from adapters.meko.records import LearningGap, Marker, SearchHit, SearchMeta, TraceRecord
 from adapters.meko.store import Store
+from core import config
 from core.types import Move, Observation, Session, check_schema_version
 
 _BANNED_TRACE_KEYS = {"text", "raw"}
-_MAX_FILE_BYTES = 5 * 1024 * 1024  # the live store's limit
 
 
 def _has_banned_key(value: Any) -> bool:
@@ -53,7 +53,7 @@ class FakeStore(FakeTables, Store):
 
     # --- conversations ---
     def save_conversation(self, session: Session, agent_id: str) -> None:
-        self._sessions.setdefault(session.session_id, checked(session))
+        self._sessions.setdefault(session.session_id, validated(session))
 
     def get_conversation(self, session_id: str) -> Session | None:
         session = self._sessions.get(session_id)
@@ -83,6 +83,7 @@ class FakeStore(FakeTables, Store):
     ) -> None:
         if len(moves) != len(self._sessions[session_id].turns):
             raise ValueError("set_turn_moves needs exactly one dict per turn")
+        check_turn_moves(moves)
         self._moves.setdefault(session_id, copy.deepcopy(moves))
 
     def set_marker(self, session_id: str, marker: Marker, agent_id: str) -> None:
@@ -96,8 +97,9 @@ class FakeStore(FakeTables, Store):
     def add_private(self, obs: Observation, agent_id: str) -> str:
         if obs.status != "private":
             raise ValueError("add_private takes private observations only (I-11)")
+        obs = validated(obs)  # refused even when the id is already stored, as live does
         if obs.obs_id not in self._observations:
-            self._observations[obs.obs_id] = checked(obs)
+            self._observations[obs.obs_id] = obs
             self._writers[obs.obs_id] = agent_id
         return obs.obs_id
 
@@ -196,7 +198,7 @@ class FakeStore(FakeTables, Store):
 
     # --- artifacts and knowledge ---
     def put_artifact(self, data: bytes, name: str, agent_id: str) -> str:
-        if len(data) > _MAX_FILE_BYTES:
+        if len(data) > config.MEKO_MAX_FILE_BYTES:
             raise ValueError("artifacts are limited to 5 MB")
         digest = hashlib.sha256(data).hexdigest()
         self._artifacts.setdefault(digest, bytes(data))
@@ -209,7 +211,7 @@ class FakeStore(FakeTables, Store):
         data = path_or_bytes
         if not isinstance(data, bytes):
             data = Path(data).read_bytes()
-        if len(data) > _MAX_FILE_BYTES:
+        if len(data) > config.MEKO_MAX_FILE_BYTES:
             raise ValueError("knowledge files are limited to 5 MB")
         doc_id = hashlib.sha256(data).hexdigest()
         self._knowledge.setdefault(doc_id, (name, data))

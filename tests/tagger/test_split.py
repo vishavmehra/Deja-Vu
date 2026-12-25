@@ -3,9 +3,10 @@
 import numpy as np
 import pytest
 
+from core import config
 from core.taxonomy import MOVES, MV_ISOLATE, MV_PAYMENT, MV_THREAT
 from tagger.model import MoveTagger
-from tagger.split import LONG_TURN_CHARS, MAX_EXTRA_SENTENCES, segments, sentences
+from tagger.split import clauses, segments, sentences
 from tests.tagger.test_model import FakeEncoder
 
 
@@ -28,11 +29,48 @@ def test_sentence_ends(text: str, expected: int) -> None:
 
 def test_short_or_single_sentence_text_is_only_itself() -> None:
     short = "Pay now. Tell nobody."
-    assert len(short) <= LONG_TURN_CHARS
+    assert len(short) <= config.TAGGER_LONG_TURN_CHARS
     assert segments(short) == [short]
-    long_one = "pay " * LONG_TURN_CHARS
+    long_one = "pay " * config.TAGGER_LONG_TURN_CHARS
     assert segments(long_one) == [long_one]
     assert segments("") == [""]
+
+
+def test_long_single_sentence_is_also_tagged_by_clause() -> None:
+    text = "Sir, please keep your camera switched on, and do not speak about this at home at all."
+    assert len(text) > config.TAGGER_LONG_TURN_CHARS
+    assert segments(text) == [
+        text,
+        "please keep your camera switched on,",
+        "and do not speak about this at home at all.",
+    ]
+    assert clauses("Pay 2,50,000 today without fail") == []
+
+
+def test_clauses_come_after_every_sentence() -> None:
+    first = "Send the money today, or we file the case."
+    second = "Nobody at home should hear of this, understood by you now?"
+    parts = segments(f"{first} {second}")
+    assert parts[1:3] == [first, second]
+    assert len(parts) > 3
+
+
+def test_budget_goes_to_every_sentence_before_any_clause(monkeypatch: pytest.MonkeyPatch) -> None:
+    long_turn = (
+        "Send the money today, or we file the case. Nobody at home should hear of this, at all."
+    )
+    assert len(long_turn) > config.TAGGER_LONG_TURN_CHARS
+    seen: list[str] = []
+
+    def recording(texts: list[str]) -> np.ndarray:
+        seen.extend(texts)
+        return FakeEncoder().encode(texts)
+
+    tagger = MoveTagger.train(FakeEncoder(), [("pay", {MV_PAYMENT}), ("hi", set())], [], seed=7)
+    monkeypatch.setattr(tagger.encoder, "encode", recording)
+    tagger.tag_many([long_turn, long_turn], max_sentences=4)
+    assert len(seen) == 6
+    assert sum(part.startswith("Nobody at home") for part in seen) == 2
 
 
 class CountingEncoder(FakeEncoder):
@@ -94,7 +132,7 @@ def test_extra_sentences_per_call_are_bounded(
     long_turn = " ".join([PAY, THREAT, ISOLATE])
     result = tagger.tag_many([long_turn] * 100)
     assert len(result) == 100
-    assert sizes == [100 + MAX_EXTRA_SENTENCES]
+    assert sizes == [100 + config.TAGGER_MAX_EXTRA_SENTENCES]
 
     sizes.clear()
     tagger.tag_many([long_turn] * 100, max_sentences=5)

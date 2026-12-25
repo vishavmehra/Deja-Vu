@@ -1,14 +1,14 @@
 import { useState } from "react";
-import { getFamilies, getMemory } from "../api";
+import { getAllFamilies, getMemory } from "../api";
 import { finding } from "../finding";
 import type { MemoryPage, Status } from "../types";
-import { Chip, Table, useLoad, View } from "../ui";
+import { Chip, Pager, Table, useLoad, View } from "../ui";
 
 export function MemoryView() {
   const [family, setFamily] = useState("");
   const [status, setStatus] = useState<Status | "">("");
   const [page, setPage] = useState(1);
-  const families = useLoad(getFamilies, "families");
+  const families = useLoad(getAllFamilies, "families");
   const load = useLoad(() => getMemory(family, status, page), `${family}|${status}|${page}`);
 
   const controls = (
@@ -30,21 +30,8 @@ export function MemoryView() {
     </>
   );
 
-  // The last known page count: the pager stays put while the next page loads.
-  const [pages, setPages] = useState(1);
-  if (load.data && load.data.pages !== pages) setPages(load.data.pages);
-  const first = page <= 1;
-  const last = page >= pages;
-  const pager = (
-    <nav className="controls" aria-label="Pages">
-      <button type="button" aria-disabled={first} onClick={() => !first && setPage(page - 1)}>Previous</button>
-      <span role="status">Page {page} of {pages}</span>
-      <button type="button" aria-disabled={last} onClick={() => !last && setPage(page + 1)}>Next</button>
-    </nav>
-  );
-
   return (
-    <View title="Memory" intro="What each decoy learned, and which notes were promoted to shared memory." load={load} controls={controls} footer={pager} simulated>
+    <View title="Memory" intro="What each decoy learned, and which notes were promoted to shared memory." load={load} controls={controls} footer={<Pager page={page} latest={load.data?.pages} onPage={setPage} />} simulated>
       {(data: MemoryPage) => {
         // Decoys that recorded the same finding, among the rows on this page.
         const seen = new Map<string, Set<string>>();

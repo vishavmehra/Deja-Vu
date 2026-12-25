@@ -33,8 +33,6 @@ def run(store: Store, *, salt: str, now: str) -> dict[str, int]:
 
 
 def _record(store: Store, session: Session, hit: EntityHit, entity: Entity) -> None:
-    store.put_entity(entity, AGENT_ID)
-    store.add_entity_session(entity.entity_id, session.session_id, AGENT_ID)
     evidence = {
         "schema_version": SCHEMA_VERSION,
         "entity_id": entity.entity_id,
@@ -50,6 +48,9 @@ def _record(store: Store, session: Session, hit: EntityHit, entity: Entity) -> N
         f"evidence_{entity.entity_id}_{session.session_id}.json",
         AGENT_ID,
     )
+    # Evidence first (flow.md section 8): a failed run never leaves an entry without its proof.
+    store.put_entity(entity, AGENT_ID)
+    store.add_entity_session(entity.entity_id, session.session_id, AGENT_ID)
     store.write_trace(
         f"{AGENT_ID}:{entity.entity_id}:{session.session_id}",
         AGENT_ID,

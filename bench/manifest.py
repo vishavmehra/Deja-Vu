@@ -10,6 +10,7 @@ import hashlib
 import json
 import platform
 import subprocess
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,21 +26,27 @@ ROOT = Path(__file__).resolve().parents[1]
 SPLITS = ("train", "calib", "test")
 
 
-def git_commit() -> str:
+def _git(*args: str) -> str:
     try:
         done = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10
-        )
+            ["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=10,
+            encoding="utf-8", errors="replace",
+        )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
     return done.stdout.strip() if done.returncode == 0 else "unknown"
 
 
+def git_commit() -> str:
+    return _git("rev-parse", "HEAD")
+
+
 def split_hashes(gold_dir: str | Path) -> dict[str, str]:
     """sha256 over the files of each split that exists."""
     out = {}
-    for split in SPLITS:
-        single, folder = Path(gold_dir) / f"{split}.jsonl", Path(gold_dir) / split
+    for split in (*SPLITS, "negatives"):  # hard negatives sit beside the gold folder
+        root = Path(gold_dir).parent if split == "negatives" else Path(gold_dir)
+        single, folder = root / f"{split}.jsonl", root / split
         files = [single] if single.is_file() else sorted(p for p in folder.glob("*") if p.is_file())
         if files:
             digest = hashlib.sha256()
@@ -76,15 +83,44 @@ def write_manifest(out_dir: Path, run_id: str, gold_dir: str | Path, **run: Any)
     return path
 
 
-def log_test_run(out_dir: Path, run_id: str, gold_dir: str | Path, why: str) -> int:
-    """Append one entry per run that reads the test split; returns how many there are."""
+def _state(gold_dir: str | Path, tagger_meta: Any, model: str | None) -> dict[str, str]:
+    """What can differ between two test runs, one short string per item."""
+    state = {f"config.{k}": repr(v) for k, v in vars(config).items() if k.isupper()}
+    state |= {f"split.{k}": v for k, v in split_hashes(gold_dir).items()}
+    return state | {
+        "commit": git_commit(),
+        "uncommitted code": hashlib.sha256(_git("diff", "HEAD").encode()).hexdigest(),
+        "encoder": f"{ENCODER_NAME}@{ENCODER_REVISION}",
+        "tagger head": repr(tagger_meta),
+        "prompts": repr(prompt_versions()),
+        "model": repr(model),
+    }
+
+
+def log_test_run(
+    out_dir: Path, run_id: str, gold_dir: str | Path, why: str, *, tables: Sequence[str] = (),
+    tagger_meta: Any = None, model: str | None = None,
+) -> int:  # fmt: skip
+    """Append one entry (section 12 layout) per run that reads the test split.
+
+    Returns how many there are. What changed is found by comparing with the last run.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / "test_runs.log"
-    split = split_hashes(gold_dir).get("test", "none")
+    path, last = out_dir / "test_runs.log", out_dir / "test_runs_last.json"
+    state = _state(gold_dir, tagger_meta, model)
+    if last.is_file():
+        before = json.loads(last.read_text(encoding="utf-8"))
+        names = sorted(k for k in set(before) | set(state) if before.get(k) != state.get(k))
+        changed = ", ".join(names) or "nothing"
+    else:
+        changed = "first logged test run"
     with path.open("a", encoding="utf-8") as log:
         log.write(
-            f"Date: {datetime.now(UTC):%Y-%m-%d}  Commit: {git_commit()}  Split hash: {split}\n"
+            f"Date: {datetime.now(UTC):%Y-%m-%d}   Commit: {state['commit']}   "
+            f"Split hash: {state.get('split.test', 'none')}\n"
             f"Why this run: {why}\n"
-            f"Tables filled: R1 R2 R3 S2  Run: {run_id}\n\n"
+            f"Tables filled: {' '.join(tables) or 'none'}   "
+            f"Changed since last test run: {changed}   Run: {run_id}\n\n"
         )
+    last.write_text(json.dumps(state), encoding="utf-8")
     return path.read_text(encoding="utf-8").count("Why this run:")

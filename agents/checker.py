@@ -9,6 +9,7 @@ reply, which still says not to pay.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -18,6 +19,7 @@ from adapters.meko.records import EdgeRow, StartRow
 from adapters.meko.store import Store
 from core import config, replies
 from core.align import align
+from core.lang import detect_lang
 from core.script_model import Counts, from_rows
 from core.types import SCHEMA_VERSION, Move, Turn, Verdict, to_dict
 from tagger.model import get_tagger
@@ -38,7 +40,7 @@ class Tagger(Protocol):
 
 def check(
     text: str,
-    lang: str,
+    lang: str | None,
     store: Store,
     *,
     check_id: str,
@@ -47,8 +49,13 @@ def check(
     now: str | None = None,
 ) -> tuple[str, str]:
     """Return (fixed reply, check_id) for a forwarded message. Never raises on bad input
-    or on a failing tagger or store. `now` (ISO 8601 UTC) is traced as `checked_at`."""
-    if lang != "hi-Latn" and lang not in replies.REPLIES["reply_no_match"]:
+    or on a failing tagger or store. `now` (ISO 8601 UTC) is traced as `checked_at`.
+
+    `lang` is the person's own choice; None replies in the language of the forward
+    (design-doc 19.1 and 21)."""
+    if lang is None:
+        lang = forward_lang(text)
+    elif lang != "hi-Latn" and lang not in replies.REPLIES["reply_no_match"]:
         lang = _DEFAULT_LANG
     try:
         verdict = _verdict(text, lang, store, check_id, money_moved, tagger, now)
@@ -59,8 +66,14 @@ def check(
         # The type only: an exception message can quote the forwarded text.
         log.warning("check %s degraded: %s", check_id, type(error).__name__)
         reply = replies.reply("no_match", None, [], lang, money_moved)
-        _trace_degraded(store, check_id, type(error).__name__, money_moved, now)
+        trace_degraded(store, check_id, type(error).__name__, money_moved, now)
     return reply, check_id
+
+
+def forward_lang(text: str) -> str:
+    """The reply language of a forwarded message, for a caller that builds a fixed reply itself
+    (api/ may import only the checker and the store). The text is not stored or logged."""
+    return detect_lang(text)
 
 
 def _verdict(
@@ -105,7 +118,9 @@ def _verdict(
     # Search by move names, not by the person's words.
     hits = store.search(" ".join(seen))[: config.CANDIDATE_TOP_N] if seen else []
     found = {hit.family_id for hit in hits}
-    candidates = [f for f in scam if f in found] or scam
+    # balance.md 3: prune by search hits only when there are many families.
+    many = len(scam) > config.CANDIDATE_TOP_N
+    candidates = ([f for f in scam if f in found] or scam) if many else scam
     lap("candidates")
 
     edges, starts = store.list_edges(), store.list_starts()  # one read each, all models
@@ -140,12 +155,20 @@ def _verdict(
         )
     lap("align")
 
+    # balance.md 8, rows 5 and 6. Trace data only: neither changes the reply.
+    ranked = sorted(verdict.scam_scores, key=verdict.scam_scores.__getitem__, reverse=True)
+    top = [verdict.scam_scores[family] for family in ranked[:2]]
+    # Every session with a move adds one start count, so their sum is the session count.
+    sessions = sum(s.count for s in starts if s.family_id == ranked[0]) if ranked else None
+
     store.write_trace(
         check_id,
         AGENT_ID,
         {
             "schema_version": SCHEMA_VERSION,
             "verdict": to_dict(verdict),
+            "top_tie": len(top) == 2 and math.isclose(*top, rel_tol=0.0, abs_tol=1e-9),
+            "evidence_sessions": sessions,  # behind the best-scoring scam family
             "moves": [turn.moves for turn in turns],
             "lines": line_count,  # over CHECK_MAX_LINES the tail was tagged as one line
             "stage_ms": stage_ms,
@@ -161,10 +184,16 @@ def _verdict(
     return verdict
 
 
-def _trace_degraded(
+def trace_degraded(
     store: Store, check_id: str, reason: str, money_moved: bool, now: str | None
 ) -> None:
-    """A minimal trace so a degraded check can still be looked up. Best effort."""
+    """Record that a check was degraded (flow.md 12.1), so its id can still be looked up.
+
+    For `check` and for a caller that fails before reaching it. Writes trace `check_id` as
+    `checker`: a `no_match` verdict with no evidence, the reply key, `degraded`, `reason`
+    and `checked_at`. No forwarded text (D-22): `reason` must be an exception type name,
+    never a message, which can quote the forward. Best effort: never raises on a failing store.
+    """
     try:
         store.write_trace(
             check_id,
@@ -184,6 +213,9 @@ def _trace_degraded(
         )
     except Exception as error:
         log.warning("check %s not traced: %s", check_id, type(error).__name__)
+
+
+_trace_degraded = trace_degraded  # old name, until api/ switches
 
 
 def _shared_counts(

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { getFamilies, getGraph } from "../api";
+import { useCallback, useState } from "react";
+import { getAllFamilies, getGraph } from "../api";
 import { MOVES, type Edge, type FamilyGraph, type Move, type ResponseClass } from "../types";
 import { Chip, Table, useLoad, View } from "../ui";
 
@@ -79,7 +79,7 @@ function path({ from, to }: Pair) {
 }
 
 export function GraphView({ id }: { id: string }) {
-  const families = useLoad(getFamilies, "families");
+  const families = useLoad(getAllFamilies, "families");
   const first = families.data?.find((f) => f.scam_class !== "genuine") ?? families.data?.[0];
   const family = id || first?.family_id || "";
   if (!family) {
@@ -123,6 +123,10 @@ function Drawing({ g, filter }: { g: FamilyGraph; filter: ResponseClass | "" }) 
   const list = pairs(g.edges, filter);
   const fresh = newPairs(g);
   const gaps = unexplored(g, filter);
+  // Where the drawing is wider than the screen, open it on its middle.
+  const centre = useCallback((el: HTMLDivElement | null) => {
+    if (el) el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
+  }, []);
   const max = Math.max(1, ...list.map((p) => p.count));
   // With a response filter on, only the moves that still have a line are lit.
   const active = new Set(filter ? list.flatMap((p) => [p.from, p.to]) : g.moves);
@@ -136,6 +140,8 @@ function Drawing({ g, filter }: { g: FamilyGraph; filter: ResponseClass | "" }) 
         <span>{g.graph_version ? `Graph version ${g.graph_version}` : "No graph version published"}</span>
       </p>
       {!list.length && <p className="muted">Not yet measured: no transitions recorded here.</p>}
+      {/* Keeps the move names readable on a phone: the drawing scrolls instead of shrinking. */}
+      <div ref={centre} className="scroll" tabIndex={0} role="region" aria-label="Script graph drawing">
       <svg className="graph" viewBox={`-60 60 ${2 * C + 120} ${2 * C - 120}`} role="img"
         aria-label={`Script graph with ${list.length} transitions. The same data is in the tables below.`}>
         <defs>
@@ -188,6 +194,7 @@ function Drawing({ g, filter }: { g: FamilyGraph; filter: ResponseClass | "" }) 
           );
         })}
       </svg>
+      </div>
       <Table
         caption="Transitions"
         head={["From", "To", "Seen", "In shared memory"]}

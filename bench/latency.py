@@ -1,7 +1,9 @@
 """Latency of tagging one turn and of one full check (docs/performance.md sections 2, 6.2).
 
-Timers live here, never in core/. A full check reads the store (one search each) and writes
-a trace, so only the minimum of 20 runs is made: search quota is lifetime.
+Timers live here, never in core/. A full check is timed as `POST /check` runs it: purpose
+"check" (no metered decision turn), one deadline, refresh, then the checker. It reads the store
+(one search each) and writes a trace, so only the minimum of 20 runs is made: search quota is
+lifetime.
 """
 
 from __future__ import annotations
@@ -14,18 +16,39 @@ from functools import partial
 import numpy as np
 
 from agents import checker
-from bench.experiments import make_row
-from bench.metrics import Item, Row
+from bench.metrics import Item, Row, make_row
 from core import config
-
-TAG_RUNS = 200  # performance.md section 6
-CHECK_RUNS = 20  # performance.md section 6.2: at least 20
 
 
 def _timed(call: Callable[[], object]) -> float:
     start = time.perf_counter()
     call()
     return (time.perf_counter() - start) * 1000
+
+
+def _check(
+    store: object, text: str, check_id: str, tagger: object
+) -> tuple[float, dict[str, float]] | None:
+    """Milliseconds for one check as the API makes it, and the trace's time per stage.
+
+    None if it failed or was degraded.
+    """
+    try:
+        with store.purpose("check"):
+            start = time.perf_counter()
+            with store.deadline(config.CHECK_STORE_BUDGET_S):
+                store.refresh()
+                checker.check(text, "en", store, check_id=check_id, tagger=tagger)
+            elapsed = (time.perf_counter() - start) * 1000
+            store.flush()  # after the reply, as the API does; not timed
+            trace = store.read_trace(check_id)
+    except Exception as error:  # the type only: a message could quote the text
+        print(f"latency: {type(error).__name__}")
+        return None
+    # The checker hides failures behind its fixed reply, and says so in the trace.
+    if trace is None or trace.payload.get("degraded"):
+        return None
+    return elapsed, trace.payload.get("stage_ms", {})
 
 
 def _rows(name: str, times: list[float], run_id: str, seed: int, condition: str) -> list[Row]:
@@ -54,28 +77,30 @@ def latency_rows(
         return []
     rng = random.Random(f"{seed}:latency")
     tagger.tag_many(turns[:1])  # warm-up: model load is not part of the figure
-    picked = rng.choices(turns, k=TAG_RUNS)
+    picked = rng.choices(turns, k=config.BENCH_TAG_RUNS)
     tag_times = [_timed(partial(tagger.tag_many, [t])) for t in picked]
 
     check_times = []
-    for i in range(CHECK_RUNS):
+    stages: dict[str, list[float]] = {}  # the checker's own stage_ms, from each trace
+    for i in range(config.BENCH_CHECK_RUNS):
         item = items[i % len(items)]
         text = "\n".join(t.text for t in item.turns)
-        check_id = f"{run_id}-latency-{i}"
-        check_times.append(
-            _timed(partial(checker.check, text, "en", store, check_id=check_id, tagger=tagger))
-        )
-        # The checker hides failures behind its fixed reply; a failed check writes no trace.
-        if store.read_trace(check_id) is None:
+        timed = _check(store, text, f"{run_id}-latency-{i}", tagger)
+        if timed is None:
             print("latency: a check failed, check latency not measured")
-            check_times = []
+            check_times, stages = [], {}
             break
+        check_times.append(timed[0])
+        for stage, ms in timed[1].items():
+            stages.setdefault(stage, []).append(ms)
 
     inner = getattr(store, "inner", store)
     condition = f"latency;store={type(inner).__name__}"
     rows = _rows("tag_turn", tag_times, run_id, seed, condition)
     if check_times:
         rows += _rows("check", check_times, run_id, seed, condition)
+    for stage, times in stages.items():  # "align" includes the reads made after the counts
+        rows += _rows(f"stage_{stage}", times, run_id, seed, condition)
     for name, times in (("tag_turn", tag_times), ("check", check_times)):
         if times:
             rows.append(make_row(run_id, seed, condition, f"{name}_max_ms", max(times), len(times)))

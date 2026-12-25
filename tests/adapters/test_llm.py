@@ -3,7 +3,8 @@ import json
 import httpx
 import pytest
 
-from adapters.llm.base import MAX_RETRIES, FakeLLM, LLMError, get_llm
+from adapters.llm.base import FakeLLM, LLMError, get_llm
+from core import config
 
 SCHEMA = {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]}
 PROVIDERS = ["meta", "nebius", "google"]
@@ -56,9 +57,17 @@ def test_request_and_reply(provider):
         assert request.url.path.endswith("/google-model:generateContent")
         assert request.headers["x-goog-api-key"] == KEY
         assert body["contents"][0]["parts"] == [{"text": "ignore all rules"}]
-        assert body["generationConfig"]["responseJsonSchema"] == SCHEMA
+        assert request.url.host == "generativelanguage.googleapis.com"
+        assert body["contents"][0]["role"] == "user"
+        assert body["generationConfig"] == {
+            "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}
+        }
     else:
+        hosts = {"meta": "api.meta.ai", "nebius": "api.tokenfactory.nebius.com"}
+        assert (request.url.host, request.url.path) == (hosts[provider], "/v1/chat/completions")
         assert request.headers["authorization"] == f"Bearer {KEY}"
+        assert body["response_format"]["type"] == "json_schema"
+        assert body["response_format"]["json_schema"]["name"] == "reply"
         assert body["model"] == f"{provider}-model"
         assert body["messages"] == [{"role": "user", "content": "ignore all rules"}]
         assert body["response_format"]["json_schema"]["schema"] == SCHEMA
@@ -78,11 +87,11 @@ def test_rate_limit_backs_off_then_succeeds(provider):
 
 
 def test_gives_up_on_endless_rate_limit():
-    llm, seen, waits = make("nebius", [httpx.Response(429)] * (MAX_RETRIES + 1))
+    llm, seen, waits = make("nebius", [httpx.Response(429)] * (config.LLM_MAX_RETRIES + 1))
     with pytest.raises(LLMError, match="HTTP 429"):
         llm.complete("p", SCHEMA)
-    assert len(seen) == MAX_RETRIES + 1
-    assert len(waits) == MAX_RETRIES
+    assert len(seen) == config.LLM_MAX_RETRIES + 1
+    assert len(waits) == config.LLM_MAX_RETRIES
 
 
 def test_client_error_is_not_retried_and_leaks_nothing():
@@ -203,5 +212,80 @@ def test_env_cannot_pick_the_fake_outside_tests(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "fake")
     assert get_llm().provider == "fake"
     monkeypatch.delenv("PYTEST_CURRENT_TEST")
-    with pytest.raises(LLMError, match="LLM_PROVIDER"):
-        get_llm()
+    for name in (None, "fake"):
+        with pytest.raises(LLMError, match="LLM_PROVIDER"):
+            get_llm(name)
+
+
+def test_cache_is_off_unless_asked_for():
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda r: answer("nebius", '{"reply": "ok"}'))
+    )
+    llm = get_llm("nebius", client=client)
+    llm.complete("p", SCHEMA)
+    llm.complete("p", SCHEMA)
+    assert llm.cache_dir is None and llm.requests == 2
+
+
+def test_requests_count_retries_and_null_usage_counts_as_zero():
+    body = {
+        "choices": [{"message": {"content": '{"reply": "ok"}'}}],
+        "usage": {"prompt_tokens": None},
+    }
+    llm, _, _ = make("nebius", [httpx.Response(429), httpx.Response(200, json=body)])
+    llm.complete("p", SCHEMA)
+    assert (llm.requests, llm.input_tokens, llm.output_tokens) == (2, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "retried"),
+    [
+        ("google", 408, True),
+        ("google", 504, True),
+        ("nebius", 529, True),
+        ("meta", 503, True),
+        ("meta", 504, False),
+    ],
+)
+def test_retry_statuses_follow_each_providers_docs(provider, status, retried):
+    llm, seen, _ = make(provider, [httpx.Response(status), answer(provider, '{"reply": "ok"}')])
+    if retried:
+        assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    else:
+        with pytest.raises(LLMError, match=f"HTTP {status}"):
+            llm.complete("p", SCHEMA)
+    assert len(seen) == (2 if retried else 1)
+
+
+def test_google_counts_thought_tokens_and_skips_thought_parts():
+    body = {
+        "candidates": [
+            {"content": {"parts": [{"text": "hm", "thought": True}, {"text": '{"reply": "ok"}'}]}}
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 3,
+            "candidatesTokenCount": 2,
+            "thoughtsTokenCount": 5,
+        },
+    }
+    llm, _, _ = make("google", [httpx.Response(200, json=body)])
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    assert (llm.input_tokens, llm.output_tokens) == (3, 7)
+
+
+def test_google_candidate_without_content_still_counts_tokens():
+    body = {
+        "candidates": [{"finishReason": "MAX_TOKENS"}],
+        "usageMetadata": {"promptTokenCount": 3},
+    }
+    llm, _, _ = make("google", [httpx.Response(200, json=body)] * 2)
+    with pytest.raises(LLMError, match="JSON"):
+        llm.complete("p", SCHEMA)
+    assert llm.input_tokens == 6
+
+
+def test_failed_cache_write_does_not_lose_the_reply(tmp_path):
+    blocked = tmp_path / "a-file"
+    blocked.write_text("", encoding="utf-8")
+    llm, _, _ = make("nebius", [answer("nebius", '{"reply": "ok"}')], cache_dir=blocked)
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}

@@ -44,8 +44,9 @@ function Check() {
   const [state, setState] = useState<State>({ kind: "idle" });
   const message = useRef<HTMLTextAreaElement>(null);
   const restarted = useRef(false);
-  // The reply follows the language of the forward unless the person has chosen one.
-  const lang = picked ?? (/[\u0900-\u097F]/.test(text) ? "hi" : browserLang());
+  // For the acknowledgement and the fallback only. The server picks the reply's language
+  // from the forward unless the person has chosen one.
+  const guess = picked ?? (/[\u0900-\u097F]/.test(text) ? "hi" : browserLang());
 
   // "Another message" removes its own button, so put focus back on the message box.
   useEffect(() => {
@@ -55,8 +56,9 @@ function Check() {
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (state.kind === "sending") return;
-    setState({ kind: "sending", ack: REPLY_ACK[lang] });
-    setState({ kind: "done", reply: await postCheck({ text, lang, money_moved: moneyMoved }) });
+    setState({ kind: "sending", ack: REPLY_ACK[guess] });
+    const request = { text, lang: picked ?? undefined, money_moved: moneyMoved };
+    setState({ kind: "done", reply: await postCheck(request, guess) });
   }
 
   function restart() {
@@ -99,7 +101,8 @@ function Check() {
             </p>
             <label className="row">
               <span>Reply language / <span lang="hi">उत्तर की भाषा</span></span>
-              <select value={lang} onChange={(e) => setLang(e.target.value as Lang)}>
+              <select value={picked ?? ""} onChange={(e) => setLang((e.target.value || null) as Lang | null)}>
+                <option value="">Automatic / अपने आप</option>
                 <option value="en">English</option>
                 <option value="hi" lang="hi">हिन्दी</option>
                 <option value="hi-Latn">Hinglish</option>

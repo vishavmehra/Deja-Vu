@@ -16,8 +16,9 @@ from typing import Any
 
 import httpx
 
+from core import config
+
 PROTOCOL_VERSION = "2025-06-18"
-ATTEMPTS = 3
 RETRY_STATUS = {429, 500, 502, 503, 504}
 PURPOSES = ("learn", "check", "console", "test")
 
@@ -28,13 +29,27 @@ class MekoError(RuntimeError):
         self.code = code
 
 
+def reply_rows(tool: str, reply: Any, *keys: str) -> list:
+    """The reply's list under the first of `keys` it has. A reply without any is a failure:
+    only an explicit empty list means "nothing found" (reference: the official skill)."""
+    for key in keys:
+        if isinstance(reply, dict) and key in reply:
+            return reply[key] or []
+    raise MekoError(f"{tool} failed: no {keys[0]} list in the reply", "bad_reply")
+
+
 class Transport:
     def __init__(
         self,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._http = httpx.Client(transport=transport, timeout=httpx.Timeout(60.0, connect=10.0))
+        self._http = httpx.Client(
+            transport=transport,
+            timeout=httpx.Timeout(
+                config.MEKO_HTTP_TIMEOUT_S, connect=config.MEKO_CONNECT_TIMEOUT_S
+            ),
+        )
         self._sleep = sleep
         self._session_id: str | None = None
         self._ready = False
@@ -82,25 +97,43 @@ class Transport:
         finally:
             self._local.deadline = previous
 
+    def remaining(self) -> float | None:
+        """Seconds left in this thread's `bounded` block (never below 0), or None outside one."""
+        deadline = getattr(self._local, "deadline", None)
+        return None if deadline is None else max(0.0, deadline - time.monotonic())
+
     def _mcp_url(self) -> str:
         raise NotImplementedError
 
     def _headers(self) -> dict[str, str]:
         raise NotImplementedError
 
-    def _send(self, method: str, url: str, *, auth: bool = True, **kwargs: Any) -> httpx.Response:
-        """Bounded retries with backoff on 429, 5xx and network errors. 403 (quota) is final."""
+    def _send(
+        self,
+        method: str,
+        url: str,
+        *,
+        auth: bool = True,
+        count: list[str] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Bounded retries with backoff on 429, 5xx and network errors. 403 (quota) is final.
+
+        `count` holds the name to count the call under; it is taken once, when the request is
+        first sent, so a call refused unsent is not counted and a retry is not counted again."""
         headers = {**(self._headers() if auth else {}), **kwargs.pop("headers", {})}
         deadline = getattr(self._local, "deadline", None)
-        attempts = ATTEMPTS if deadline is None else 1
+        attempts = config.MEKO_ATTEMPTS if deadline is None else 1
         for attempt in range(attempts):
             last = attempt == attempts - 1
             if deadline is not None:
                 kwargs["timeout"] = deadline - time.monotonic()
                 if kwargs["timeout"] <= 0:
                     raise MekoError("out of time", "timeout")
+            if count:
+                self._count(count.pop())
             try:
-                response = self._http.request(method, url, headers=headers, **kwargs)
+                response = self._read_capped(method, url, headers=headers, **kwargs)
             except httpx.TransportError as error:
                 if last:
                     code = "timeout" if isinstance(error, httpx.TimeoutException) else "network"
@@ -108,10 +141,29 @@ class Transport:
             else:
                 if response.status_code not in RETRY_STATUS or last:
                     return response
-            self._sleep(0.5 * 2**attempt)
+            self._sleep(config.MEKO_RETRY_BACKOFF_S * 2**attempt)
         raise AssertionError("unreachable")
 
-    def _rpc(self, method: str, params: dict | None = None, notify: bool = False) -> Any:
+    def _read_capped(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """One request whose decoded body is never held beyond `config.MEKO_MAX_RESPONSE_BYTES`."""
+        body = bytearray()
+        with self._http.stream(method, url, **kwargs) as response:
+            for chunk in response.iter_bytes():
+                body += chunk
+                if len(body) > config.MEKO_MAX_RESPONSE_BYTES:
+                    raise MekoError("reply too large", "too_large")
+        headers = response.headers.copy()
+        for name in ("content-encoding", "content-length", "transfer-encoding"):
+            headers.pop(name, None)  # `body` is already decoded
+        return httpx.Response(response.status_code, headers=headers, content=bytes(body))
+
+    def _rpc(
+        self,
+        method: str,
+        params: dict | None = None,
+        notify: bool = False,
+        count: list[str] | None = None,
+    ) -> Any:
         body: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             body["params"] = params
@@ -124,9 +176,11 @@ class Transport:
             headers["Mcp-Session-Id"] = self._session_id
         if method != "initialize":
             headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
-        response = self._send("POST", self._mcp_url(), json=body, headers=headers)
+        response = self._send("POST", self._mcp_url(), json=body, headers=headers, count=count)
         if response.status_code >= 400:
             code = "session_expired" if response.status_code == 404 else str(response.status_code)
+            # VERIFY IN MEKO: a quota refusal carries the string "free_tier_limit_reached" in
+            # its body, possibly with HTTP 403
             if "free_tier_limit_reached" in response.text:
                 code = "free_tier_limit_reached"
             raise MekoError(f"MCP {method} failed: HTTP {response.status_code} ({code})", code)
@@ -153,16 +207,16 @@ class Transport:
         self._rpc("notifications/initialized", notify=True)
         self._ready = True
 
-    def _request(self, method: str, params: dict) -> Any:
+    def _request(self, method: str, params: dict, count: list[str] | None = None) -> Any:
         self._connect()
         try:
-            return self._rpc(method, params)
+            return self._rpc(method, params, count=count)
         except MekoError as error:
             if error.code != "session_expired" or not self._session_id:
                 raise
         self._session_id, self._ready = None, False
         self._connect()
-        return self._rpc(method, params)
+        return self._rpc(method, params, count=count)
 
 
 def _rpc_message(response: httpx.Response, request_id: int) -> dict:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, get_args
 
 SCHEMA_VERSION = 1
 
@@ -122,16 +122,32 @@ def check_schema_version(v: int) -> None:
         raise ValueError(f"schema_version {v} is newer than supported {SCHEMA_VERSION}")
 
 
+def _check_moves(cls: type, fields: dict[str, Any]) -> None:
+    """Refuse a stored record naming a move outside the 12; never remap it (flow 12.4)."""
+    names = [fields[k] for k in ("move", "from_move", "to_move") if k in fields]
+    if cls is Session:
+        names += [move for turn in fields["turns"] for move in turn["moves"]]
+    elif cls is Verdict:
+        names += [pair[0] for pair in fields["next_moves"]]
+    elif cls is Observation and fields["kind"] == "transition":
+        names += [fields["payload"][k] for k in ("from", "to") if k in fields["payload"]]
+    for name in names:
+        # core/taxonomy.py builds MOVES from this Literal (importing it here would be a cycle)
+        if name not in get_args(Move):
+            raise ValueError(f"unknown move name {name!r} in stored {cls.__name__}")
+
+
 def to_dict(record: Any) -> dict[str, Any]:
     """Dataclass record to a JSON-serialisable dict."""
     return asdict(record)
 
 
 def from_dict(cls: type[T], data: dict[str, Any]) -> T:
-    """Rebuild a record from its JSON form. Checks schema_version when present."""
+    """Rebuild a record from its JSON form. Checks schema_version and move names."""
     fields = dict(data)
     if "schema_version" in fields:
         check_schema_version(fields["schema_version"])
+    _check_moves(cls, fields)
     if cls is Session:
         fields["turns"] = [Turn(**t) for t in fields["turns"]]
     elif cls is Verdict:

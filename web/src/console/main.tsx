@@ -31,8 +31,12 @@ function App() {
   const keyInput = useRef<HTMLInputElement>(null);
   const main = useRef<HTMLElement>(null);
   // A link or form that navigated may have removed itself; do not leave focus nowhere.
+  // Not on first load: that would start keyboard users past the navigation.
+  const shown = useRef(`${name}/${id}`);
   useEffect(() => {
-    if (document.activeElement === document.body && location.hash) main.current?.focus();
+    if (shown.current === `${name}/${id}`) return;
+    shown.current = `${name}/${id}`;
+    if (document.activeElement === document.body) main.current?.focus();
   }, [name, id]);
   useEffect(() => {
     const ask = () => {

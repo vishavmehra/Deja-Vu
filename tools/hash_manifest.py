@@ -2,7 +2,9 @@
 
 Make it:   python -m tools.hash_manifest <folder> > <file outside the repository>
 Check it:  python -m tools.hash_manifest <folder> --compare <that file>
-Only hashes and relative paths are printed, never file content.
+--compare also reads the manifest made by the PowerShell command of checklist F-2
+(upper-case hashes, full Windows paths).
+Only hashes and paths are printed, never file content.
 """
 
 from __future__ import annotations
@@ -21,6 +23,15 @@ def manifest(folder: Path) -> list[str]:
     return [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}" for name, p in files]
 
 
+def normalise(line: str, folder_name: str) -> str:
+    """A manifest line in this tool's form: lower-case hash, path relative to the folder."""
+    digest, _, name = line.strip().partition("  ")
+    name = name.replace("\\", "/")
+    if name[1:2] == ":" or name.startswith("/"):  # a full path, as Get-FileHash writes it
+        name = name.rpartition(f"/{folder_name}/")[2]
+    return f"{digest.lower()}  {name}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hash every file in a folder.")
     parser.add_argument("folder", type=Path)
@@ -33,7 +44,9 @@ def main(argv: list[str] | None = None) -> int:
     # utf-16 is what Windows PowerShell's `>` writes.
     raw = args.compare.read_bytes()
     then = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
-    changed = sorted(set(now) ^ set(then.splitlines()))
+    folder_name = args.folder.resolve().name
+    earlier = {normalise(line, folder_name) for line in then.splitlines() if line.strip()}
+    changed = sorted(set(now) ^ earlier)
     print("\n".join(changed) if changed else "manifest matches")
     return 1 if changed else 0
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from bench.experiments import evaluate_condition
 from bench.metrics import EvalTurn, Item, Row
-from core.types import Observation, Session, from_dict, to_dict
+from core.types import SCHEMA_VERSION, Observation, Session, from_dict, to_dict
 
 
 def save(
@@ -23,6 +23,7 @@ def save(
     if any(s.source != "simulated" for s in sessions):
         raise ValueError("only simulated conversations are saved by the harness")
     data = {
+        "schema_version": SCHEMA_VERSION,
         "condition": condition,
         "seed": seed,
         "rounds": rounds,
@@ -59,15 +60,37 @@ class _Replay:
         return []  # search results are not saved; its token row is left out
 
 
+def stored(out_dir: Path, conditions: Sequence[str], seeds: Sequence[int], size: int) -> list[Path]:
+    """One saved file per condition and seed, the closest to `size` sessions; [] if any is
+    missing. Only runs with a real model are ever saved (dry runs write to a temporary folder).
+    """
+    found = []
+    for condition in conditions:
+        for seed in seeds:
+            files = list(out_dir.glob(f"transcripts_{condition}_s{seed}_n*.json"))
+            if not files:
+                return []
+            found.append(min(files, key=lambda p: (abs(int(p.stem.rsplit("_n", 1)[1]) - size), p)))
+    return found
+
+
 def recompute(path: str | Path, run_id: str = "recomputed") -> list[Row]:
+    """The ablation rows of one saved file; `bench.replay` rebuilds everything else."""
+    return evaluate(path, run_id)[0]
+
+
+def evaluate(path: str | Path, run_id: str) -> tuple[list[Row], dict, _Replay, list[Item]]:
+    """Ablation rows, hits by round, and the saved conversations and items behind them."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     items = [
         Item(sid, family, tuple(EvalTurn(text, top, frozenset(t)) for text, top, t in turns))
         for sid, family, turns in data["items"]
     ]
-    rows, _ = evaluate_condition(
-        _Replay(data), data["condition"], run_id=run_id, seed=data["seed"],
+    replayed = _Replay(data)
+    rows, by_round = evaluate_condition(
+        replayed, data["condition"], run_id=run_id, seed=data["seed"],
         rounds=data["rounds"], items=items, truth={tuple(x) for x in data["truth"]},
     )  # fmt: skip
     live_only = ("search_tokens_per_lookup", "searches_without_token_savings", "meko_token")
-    return [r for r in rows if not r.metric.startswith(live_only)]
+    kept = [r for r in rows if not r.metric.startswith(live_only)]
+    return kept, by_round, replayed, items

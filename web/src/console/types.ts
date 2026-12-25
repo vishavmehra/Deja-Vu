@@ -88,7 +88,9 @@ export type Edge = {
 
 export type FamilyGraph = { family_id: string; graph_version: number; moves: Move[]; edges: Edge[] };
 
-export type MemoryPage = { items: Observation[]; page: number; pages: number };
+export type Page<T> = { items: T[]; page: number; pages: number };
+
+export type MemoryPage = Page<Observation>;
 
 export type Source = "real" | "simulated";
 

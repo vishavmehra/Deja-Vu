@@ -1,4 +1,5 @@
-"""Auditor: "why was this flagged, promoted or held back?" (flow 6 and 10). No model, no prose.
+"""Auditor: "why was this flagged, promoted, held back or taken back?" (flow 6 and 10).
+No model, no prose.
 
 `run` publishes each explanation as a trace, `auditor:explain:<trace_id>`, which the API
 serves; `api/` never imports this module. Explanations are structured data for the
@@ -21,7 +22,8 @@ from core.types import to_dict
 
 AGENT_ID = "auditor"
 PREFIX = f"{AGENT_ID}:explain:"
-_DECISIONS = {"promote", "quarantine", "hold", "entity"}
+_DECISIONS = {"promote", "quarantine", "hold", "retract", "entity"}
+_HOLD = "verifier:hold:"  # followed by <obs_id>:<digest of the evidence>
 
 
 def run(store: Store, *, now: str, ids: list[str] | None = None) -> dict[str, list[str]]:
@@ -48,22 +50,29 @@ def explain(store: Store, check_or_event_id: str) -> dict[str, Any]:
     Keys follow the order of flow section 10.
     """
     record = store.read_trace(check_or_event_id) or _verifier_trace(store, check_or_event_id)
+    if record is None and check_or_event_id.startswith(_HOLD):  # no digest: the latest hold
+        record = _latest_hold(store, check_or_event_id.removeprefix(_HOLD))
     if record is None:
         raise KeyError(check_or_event_id)
     payload = record.payload
     fields = {**payload, **payload.get("verdict", {})}  # the checker nests its verdict
     wanted = fields.get("evidence_obs") or fields.get("obs_ids") or []
+    if payload.get("action") == "retract":  # it names only the observation taken back
+        wanted = [payload["obs_id"]]
     known = {o.obs_id: o for o in store.list_observations(include_superseded=True)}
     memories = [known[i] for i in wanted if i in known]
 
     decoys = {o.decoy_id for o in memories} | set(payload.get("decoy_ids", []))
     learned = {(o.decoy_id, o.session_id) for o in memories}
     for obs in memories:  # the decoys that corroborated a memory learned it too
-        promotion = _verifier_trace(store, obs.obs_id)
+        # the promotion itself, not a later retraction: an old check must still read the same
+        promotion = store.read_trace(f"verifier:promote:{obs.obs_id.partition(':')[0]}")
         if promotion is not None:
             decoys |= set(promotion.payload.get("decoy_ids", []))
             sources = [known[i] for i in promotion.payload.get("obs_ids", []) if i in known]
             learned |= {(o.decoy_id, o.session_id) for o in sources}
+    if "session_id" in payload:  # an entity trace cites its session directly, not a memory
+        learned |= {(decoy, payload["session_id"]) for decoy in payload.get("decoy_ids", [])}
 
     kind = _kind(payload) or payload.get("action", "event")
     rule = payload.get("rule")
@@ -101,7 +110,8 @@ def _session(store: Store, decoy_id: str, session_id: str) -> dict[str, Any]:
 
 
 def list_recent(store: Store, limit: int = 20) -> list[dict[str, Any]]:
-    """Latest decisions (checks, promotions, quarantines, holds, entities), newest first."""
+    """Latest decisions (checks, promotions, quarantines, holds, retractions, entities),
+    newest first."""
     return [
         {
             "trace_id": r.trace_id,
@@ -127,12 +137,19 @@ def _decisions(store: Store) -> list[TraceRecord]:
 
 def _verifier_trace(store: Store, obs_id: str) -> TraceRecord | None:
     base = obs_id.partition(":")[0]
-    # latest decision first: a held observation may be quarantined or promoted afterwards
-    for action in ("quarantine", "promote", "hold"):
+    # latest decision first: a held observation may be quarantined or promoted afterwards,
+    # and a promoted one taken back
+    for action in ("retract", "quarantine", "promote"):
         record = store.read_trace(f"verifier:{action}:{base}")
         if record is not None:
             return record
-    return None
+    return _latest_hold(store, base)
+
+
+def _latest_hold(store: Store, obs_id: str) -> TraceRecord | None:
+    """One observation has a hold trace per set of evidence; the store lists newest first."""
+    holds = store.list_traces(prefix=f"{_HOLD}{obs_id}:", limit=1)
+    return holds[0] if holds else None
 
 
 def main(argv: list[str] | None = None) -> None:

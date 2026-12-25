@@ -6,26 +6,23 @@ import random
 from dataclasses import replace
 
 from bench import baselines
-from bench.experiments import make_row, paired_difference, token_rows
-from bench.metrics import Row, bootstrap, score
+from bench.answers import Answers
+from bench.compare import paired_difference
+from bench.metrics import Row, bootstrap, make_row, score
+from bench.tokens import token_rows
 
 
-def baseline_rows(store, tagger, llm, items, run_id, seed, ours=None, log=None) -> list[Row]:
+def baseline_rows(
+    store, tagger, llm, items, run_id, seed, ours=None, log=None, answers: Answers | None = None
+) -> list[Row]:
     """Baselines on the shared-on training sessions and the same evaluation items.
 
     `ours` is the move model's hits, for the interval of each difference (section 7.4).
     """
     sessions = [s for s in store.list_conversations() if s.family_hint]
-    predictors = {
-        "baseline_ngram": baselines.bigram(sessions),
-        "baseline_pooled": baselines.pooled(sessions, tagger.encoder),
-    }
-    raw = None
-    if llm is None:
+    predictors, raw = (answers or Answers()).predictors("all", sessions, tagger.encoder, llm, log)
+    if raw is None:
         print("baseline_raw_llm: not measured (offline)")
-    else:
-        raw = baselines.RawLLM(sessions, tagger.encoder, llm, log)
-        predictors["baseline_raw_llm"] = raw.predict
     rows = []
     for name, predict in predictors.items():
         hits = score(items, [predict])

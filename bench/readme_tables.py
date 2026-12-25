@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from bench.metrics import MEAN_SEED, Row
+from bench.metrics import MEAN_SEED, TOKENISER, TRUTH_NOTE, Row, shown
 
 NONE = "not measured"
 _SYSTEMS = (
@@ -35,8 +35,8 @@ def _cell(row: Row | None) -> str:
     if row is None:
         return NONE
     if row.ci_low == row.ci_high:
-        return f"{row.value:.3f}"
-    return f"{row.value:.3f} [{row.ci_low:.3f}, {row.ci_high:.3f}]"
+        return shown(row)
+    return f"{shown(row)} [{row.ci_low:.3f}, {row.ci_high:.3f}]"
 
 
 def _n(row: Row | None) -> str:
@@ -94,26 +94,41 @@ def _r3(rows: Sequence[Row]) -> list[str]:
     return _markdown("Table R3: hard negatives (real)", header, body)
 
 
+def _seeds_of(row: Row | None) -> str:
+    """The seeds behind the figures of a line, not every seed that happens to be around."""
+    if row is None:
+        return NONE
+    if row.seed != MEAN_SEED:
+        return str(row.seed)
+    named = [p for p in row.condition.split(";") if p.startswith("mean of seeds ")]
+    return named[0].removeprefix("mean of seeds ") if named else "mean"
+
+
 def _s1(rows: Sequence[Row]) -> list[str]:
-    seeds = ", ".join(map(str, sorted({r.seed for r in rows if r.seed != MEAN_SEED})))
     conditions = (
         ("Shared ON (guided)", "shared_on"),
         ("Shared OFF (isolated decoys)", "shared_off"),
         ("Uniform (random), shared on", "uniform"),
+        ("Pooled transcripts (baseline)", "baseline_pooled"),
+        ("Difference: ON minus OFF", "shared_on-minus-shared_off"),
+        ("Difference: guided minus uniform", "shared_on-minus-uniform"),
     )
     body = []
     for name, key in conditions:
+        top1, mass = _find(rows, key, "next_top1"), _find(rows, key, "missing_mass")
         body.append([
-            name, seeds,
+            name, _seeds_of(mass or top1),
             _whole(_find(rows, key, "sessions")),
-            _cell(_find(rows, key, "missing_mass")),
+            _cell(mass),
             _cell(_find(rows, key, "missing_mass_error")),
-            _cell(_find(rows, key, "next_top1")),
+            _cell(top1),
             _whole(_find(rows, key, "meko_calls")),
         ])  # fmt: skip
     header = ("Condition", "Seeds", "Sessions", "Missing mass [CI]", "Estimate error",
               "Top-1 [CI]", "Meko calls")  # fmt: skip
-    return _markdown("Table S1: simulated, self-authored: shared memory on/off", header, body)
+    lines = _markdown("Table S1: simulated, self-authored: shared memory on/off", header, body)
+    note = f"Coverage figures: {TRUTH_NOTE}. The comparison is not exact: it carries "
+    return [*lines, note + "the labeller's error.", ""]
 
 
 def _s2(rows: Sequence[Row], source: str) -> list[str]:
@@ -125,21 +140,29 @@ def _s2(rows: Sequence[Row], source: str) -> list[str]:
         ("Ours", ours, "latency", "check_p95_ms"),
         ("Raw-transcript LLM", "baseline_raw_llm", "baseline_raw_llm", "latency_p95_ms"),
     ):
+        median = _find(rows, key, "context_tokens_per_lookup_p50")
+        high = _find(rows, key, "context_tokens_per_lookup_p95")
         body.append([
             name,
-            _cell(_find(rows, key, "context_tokens_per_lookup")),
+            f"{_whole(median)} / {_whole(high)}",
+            _n(median),
             _cell(_find(rows, key, "model_tokens_per_lookup")),
             _cell(_find(rows, latency_at, metric)),
+            _cell(_find(rows, key, "next_top1")),
             reported if name == "Ours" else "-",
         ])  # fmt: skip
     header = (
         "System",
-        "Context tokens retrieved",
+        "Context tokens retrieved (median / p95)",
+        "n lookups",
         "Model tokens",
         "p95 latency (ms)",
+        "Top-1 [95% CI]",
         "Meko-reported tokens saved",
     )
-    return _markdown(f"Table S2: cost per lookup ({source})", header, body)
+    named = "simulated, self-authored" if source == "simulated" else source
+    lines = _markdown(f"Table S2: cost per lookup ({named})", header, body)
+    return [*lines, f"Tokens counted with the {TOKENISER} tokeniser.", ""]
 
 
 def _s3(rows: Sequence[Row]) -> list[str]:

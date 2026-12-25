@@ -2,7 +2,8 @@ import { API_BASE, USE_MOCK } from "../shared/env";
 import { FALLBACK_REPLY } from "./fallbackReply.generated";
 
 export type Lang = "en" | "hi" | "hi-Latn";
-export type CheckRequest = { text: string; lang: Lang; money_moved: boolean };
+// `lang` is only the person's own pick: without it the server replies in the forward's language.
+export type CheckRequest = { text: string; lang?: Lang; money_moved: boolean };
 
 const TIMEOUT_MS = 20_000;
 export const MAX_TEXT_CHARS = 10_000; // api/schemas.py
@@ -20,7 +21,7 @@ const REFUSALS: Record<string, number> = { too_large: 413, invalid_request: 422,
  * A stand-in for the API's answer. `?fail=too_large`, `invalid_request` or `rate_limited`
  * gives that refusal; `?fail=network` gives no answer at all.
  */
-function mockResponse({ lang, money_moved }: CheckRequest): Response {
+function mockResponse({ lang = "en", money_moved }: CheckRequest): Response {
   const fail = new URLSearchParams(location.search).get("fail") ?? "";
   if (fail === "network") throw new TypeError("sample network failure");
   const status = Object.hasOwn(REFUSALS, fail) ? REFUSALS[fail] : undefined;
@@ -34,10 +35,10 @@ function mockResponse({ lang, money_moved }: CheckRequest): Response {
 
 /**
  * The text to show for a message. Never throws. A response body with a `reply` is shown
- * whatever its status, except 413 (English only, see above). Otherwise this is the checker's
- * own degraded reply in the chosen language.
+ * whatever its status, except a refusal the API could only word in English: 413, or any refusal
+ * of a request without `lang`. Otherwise this is the checker's own degraded reply in `guess`.
  */
-export async function postCheck(request: CheckRequest): Promise<string> {
+export async function postCheck(request: CheckRequest, guess: Lang): Promise<string> {
   try {
     const res = USE_MOCK ? mockResponse(request) : await fetch(`${API_BASE}/check`, {
       method: "POST",
@@ -46,9 +47,9 @@ export async function postCheck(request: CheckRequest): Promise<string> {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const body = (await res.json()) as { reply?: unknown } | null;
-    if (res.status !== 413 && typeof body?.reply === "string" && body.reply) return body.reply;
+    if (res.status !== 413 && (res.ok || request.lang) && typeof body?.reply === "string" && body.reply) return body.reply;
   } catch {
     // unreachable, timed out or not JSON: fall through
   }
-  return FALLBACK_REPLY[request.lang][request.money_moved ? "moneyMoved" : "notMoved"];
+  return FALLBACK_REPLY[guess][request.money_moved ? "moneyMoved" : "notMoved"];
 }

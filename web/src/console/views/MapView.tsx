@@ -1,6 +1,7 @@
+import { useState } from "react";
 import { getFamilies } from "../api";
-import type { Family } from "../types";
-import { Table, useLoad, View } from "../ui";
+import type { Family, Page } from "../types";
+import { Pager, Table, useLoad, View } from "../ui";
 
 /** A measured figure always carries its source (docs/constraints.md). */
 const missingMass = (f: Family) =>
@@ -12,11 +13,12 @@ const missingMass = (f: Family) =>
 const kind = (f: Family) => (f.scam_class === "genuine" ? "comparison model, not a scam family" : f.scam_class);
 
 export function MapView() {
-  const load = useLoad(getFamilies, "families");
+  const [page, setPage] = useState(1);
+  const load = useLoad(() => getFamilies(page), String(page));
   return (
     <View title="Live map" intro="Scam families, how many sessions each has, and how much of the scripts is still missing."
-      load={load} simulated>
-      {(families: Family[]) => {
+      load={load} footer={<Pager page={page} latest={load.data?.pages} onPage={setPage} />} simulated>
+      {({ items: families }: Page<Family>) => {
         if (!families.length) return <p className="muted">Not yet measured: no families recorded.</p>;
         const overall = families.find((f) => f.missing_mass_scope === "all_families");
         return (

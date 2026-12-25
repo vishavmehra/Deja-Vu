@@ -4,7 +4,7 @@ import { Chip, Table, useLoad, View } from "../ui";
 
 const W = 640;
 const H = 260;
-const PAD = { left: 72, right: 16, top: 30, bottom: 40 };
+const PAD = { left: 92, right: 16, top: 18, bottom: 40 };
 const STYLES = ["s0", "s1", "s2", "s3"];
 // bench/report.py: coverage figures are measured against tagger-labelled truth.
 const TRUTH = ["true_unseen_share", "missing_mass_error", "missing_mass"];
@@ -57,10 +57,11 @@ function Curve({ points, name, source, scope }: {
   const y = (v: number) => H - PAD.bottom - ((v - bottom) / (top - bottom)) * (H - PAD.top - PAD.bottom);
   return (
     <figure>
+      {/* Outside the drawing so that it wraps on a narrow screen instead of being cut off. */}
+      <p className="chart-title">{title}</p>
       <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}. The values are in the table below.`}>
         <g className="axis">
-          <text x={PAD.left} y={16}>{title}</text>
-          <text transform={`translate(14 ${(PAD.top + H - PAD.bottom) / 2}) rotate(-90)`} textAnchor="middle">{name}</text>
+          <text transform={`translate(22 ${(PAD.top + H - PAD.bottom) / 2}) rotate(-90)`} textAnchor="middle">{name}</text>
         </g>
         {[0, 0.25, 0.5, 0.75, 1].map((f) => {
           const v = bottom + f * (top - bottom);

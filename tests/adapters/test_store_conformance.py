@@ -247,3 +247,61 @@ def test_traces(store):
     assert [t.trace_id for t in store.list_traces("checker:", 1)] == ["checker:2"]
     with pytest.raises(ValueError):
         store.write_trace("c", "a", {"evidence": [{"Text": "hi"}]})
+
+
+def test_shared_count_retraction_applies_once_and_stops_at_zero(store):
+    def delta(shared: int) -> EdgeRow:
+        return EdgeRow("fam_x", "mv_isolate", "mv_payment", "rc_comply", shared_count=shared)
+
+    def shared() -> int:
+        (edge,) = store.list_edges("fam_x")
+        return edge.shared_count
+
+    for key in ("shared:s1", "shared:s2", "shared:s1"):
+        store.upsert_edge(delta(1), key, "verifier")
+    assert shared() == 2
+    for _ in range(2):  # the repeat changes nothing
+        store.upsert_edge(delta(-1), "retract:s1", "verifier")
+    assert shared() == 1
+    store.upsert_edge(delta(-5), "retract:s2", "verifier")
+    assert shared() == 0
+    store.upsert_edge(delta(1), "shared:s3", "verifier")
+    assert shared() == 1  # no hidden debt below zero
+
+
+def test_unknown_move_names_are_refused(store):
+    store.save_conversation(session("s1"), "decoy_01")
+    bad_turns = [replace(session("s2").turns[0], moves={"mv_bogus": 1.0})]
+    for bad in [
+        lambda: store.save_conversation(replace(session("s2"), turns=bad_turns), "decoy_01"),
+        lambda: store.set_turn_moves("s1", [{"mv_bogus": 1.0}], "cartographer"),
+        lambda: store.upsert_start(StartRow("fam_x", "mv_bogus", 1), "k", "cartographer"),
+        lambda: store.add_private(replace(obs(), payload={"from": "mv_bogus"}), "decoy_01"),
+        lambda: store.add_private(replace(obs(), payload={"to": "mv_bogus"}), "decoy_01"),
+        lambda: store.upsert_edge(
+            EdgeRow("fam_x", "mv_bogus", "mv_payment", "rc_comply", count=1), "k", "c"
+        ),
+        lambda: store.upsert_edge(
+            EdgeRow("fam_x", "mv_payment", "mv_bogus", "rc_comply", count=1), "k", "c"
+        ),
+    ]:
+        with pytest.raises(ValueError):
+            bad()
+    assert store.get_conversation("s2") is None
+    assert store.list_starts() == []
+    assert store.list_observations(include_superseded=True) == []
+    assert store.list_edges() == []
+
+
+def test_stored_observation_and_edge_with_unknown_moves_are_skipped_and_counted(server):  # noqa: F811
+    """Load path: only the live store reads back records it did not check itself."""
+    with live(server) as made:
+        made.add_private(obs("good"), "decoy_01")
+        made.add_private(replace(obs("bad"), payload={"from": "mv_threat"}), "decoy_01")
+        made.upsert_edge(EdgeRow("fam_x", "mv_isolate", "mv_payment", "rc_comply"), "k1", "c")
+        made.upsert_edge(EdgeRow("fam_x", "mv_threat", "mv_payment", "rc_comply"), "k2", "c")
+    server.memories = [(p, i, t.replace("mv_threat", "mv_bogus")) for p, i, t in server.memories]
+    fresh = live(server)
+    assert [o.obs_id for o in fresh.list_observations()] == ["good"]
+    assert [e.from_move for e in fresh.list_edges()] == ["mv_isolate"]
+    assert fresh.skipped_counts() == {"observation": 1, "edge": 1}

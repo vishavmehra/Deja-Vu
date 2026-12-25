@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import logging
+from collections import Counter
 from dataclasses import replace
 from typing import Any, get_args
 
@@ -14,13 +16,27 @@ from adapters.meko.records import (
     Source,
     StartRow,
 )
-from core.types import Assignment, Entity, check_schema_version
+from core.taxonomy import MOVES
+from core.types import Assignment, Entity, check_schema_version, from_dict, to_dict
+
+log = logging.getLogger(__name__)
 
 
 def checked(record: Any) -> Any:
     """Version-check and copy, so callers never share mutable state with the store."""
     check_schema_version(record.schema_version)
     return copy.deepcopy(record)
+
+
+def validated(record: Any) -> Any:
+    """`checked` for writes: also refuses a move name outside the 12 (flow 12.4)."""
+    from_dict(type(record), to_dict(record))
+    return checked(record)
+
+
+def check_turn_moves(moves: list[dict]) -> None:
+    if any(name not in MOVES for turn in moves for name in turn):
+        raise ValueError("unknown move name in turn moves")
 
 
 class FakeTables:
@@ -34,6 +50,16 @@ class FakeTables:
         self._assignments: dict[str, Assignment] = {}
         self._taken: dict[str, str] = {}  # assign_id -> session_id
         self._bench: dict[tuple, BenchmarkRow] = {}
+        self._skipped: set[tuple[str, str]] = set()  # (kind, record id) refused on load
+
+    def _skip(self, kind: str, record_id: str) -> None:
+        """Report a stored record that was refused. Never log its content."""
+        if (kind, record_id) not in self._skipped:
+            self._skipped.add((kind, record_id))
+            log.warning("skipped a bad stored record: kind=%s id=%s", kind, record_id)
+
+    def skipped_counts(self) -> dict[str, int]:
+        return dict(Counter(kind for kind, _ in self._skipped))
 
     def upsert_family(self, family: Family, agent_id: str) -> None:
         self._families.setdefault(family.family_id, checked(family))
@@ -42,27 +68,24 @@ class FakeTables:
         return [checked(f) for f in self._families.values()]
 
     def upsert_edge(self, delta: EdgeRow, key: str, agent_id: str) -> None:
-        check_schema_version(delta.schema_version)
+        validated(delta)
         pk = (delta.family_id, delta.from_move, delta.to_move, delta.response_class)
         if (pk, key) in self._counted:
             return
         self._counted.add((pk, key))
-        old = self._edges.get(pk)
-        if old is None:
-            self._edges[pk] = delta
-            return
+        old = self._edges.get(pk) or replace(delta, count=0, shared_count=0, weighted_count=0.0)
         self._edges[pk] = replace(
             old,
-            count=old.count + delta.count,
-            shared_count=old.shared_count + delta.shared_count,
-            weighted_count=old.weighted_count + delta.weighted_count,
+            count=max(0, old.count + delta.count),
+            shared_count=max(0, old.shared_count + delta.shared_count),
+            weighted_count=max(0.0, old.weighted_count + delta.weighted_count),
         )
 
     def list_edges(self, family: str | None = None) -> list[EdgeRow]:
         return [checked(e) for e in self._edges.values() if family in (None, e.family_id)]
 
     def upsert_start(self, delta: StartRow, key: str, agent_id: str) -> None:
-        check_schema_version(delta.schema_version)
+        validated(delta)
         pk = (delta.family_id, delta.move)
         if (pk, key) in self._counted:
             return
@@ -99,7 +122,7 @@ class FakeTables:
         return [checked(r) for r in sorted(rows, key=lambda r: r.version)]
 
     def create_assignment(self, assignment: Assignment, agent_id: str) -> None:
-        self._assignments.setdefault(assignment.assign_id, checked(assignment))
+        self._assignments.setdefault(assignment.assign_id, validated(assignment))
 
     def list_assignments(self, family: str | None = None) -> list[Assignment]:
         return [checked(a) for a in self._assignments.values() if family in (None, a.family_id)]

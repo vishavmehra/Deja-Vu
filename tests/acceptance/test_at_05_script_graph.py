@@ -47,6 +47,18 @@ def test_at_05_edges_match_the_sessions_and_distributions_sum_to_one(
         (e.family_id, e.from_move, e.to_move, e.response_class): e.count for e in edges
     } == dict(expected)
 
+    # shared_count is the number of distinct corroborating chats, not of repeats.
+    chats: dict = {}
+    for obs in store.list_observations(status="shared"):
+        step = (obs.family_id, obs.payload["from"], obs.payload["to"], obs.payload["given"])
+        chats.setdefault(step, set()).add(obs.session_id)
+    assert chats
+    assert {
+        (e.family_id, e.from_move, e.to_move, e.response_class): e.shared_count
+        for e in edges
+        if e.shared_count
+    } == {step: len(sessions_seen) for step, sessions_seen in chats.items()}
+
     counts = from_rows([asdict(e) for e in edges], [asdict(s) for s in store.list_starts()])
     for family in {s.family_hint for s in sessions}:
         for move in MOVES:

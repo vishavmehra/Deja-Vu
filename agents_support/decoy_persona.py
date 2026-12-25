@@ -13,9 +13,11 @@ class Persona(NamedTuple):
     age: int
     occupation: str
     style_notes: str
+    gender: str  # "f" or "m": the verb forms the persona uses of themself
 
 
-_NAMES = ("Asha", "Kiran", "Suman", "Jyoti", "Neelam", "Shashi", "Kamal", "Vimal")
+_NAMES = {"f": ("Asha", "Jyoti", "Neelam", "Suman"), "m": ("Kamal", "Kiran", "Shashi", "Vimal")}
+_FORMS = {"f": "feminine", "m": "masculine"}
 _OCCUPATIONS = (
     "a retired office clerk",
     "a school librarian",
@@ -32,9 +34,11 @@ _STYLES = (
 
 def persona(decoy_id: str) -> Persona:
     rng = random.Random(f"persona:{decoy_id}")
+    gender = rng.choice(("f", "m"))
     return Persona(
-        rng.choice(_NAMES),
+        rng.choice(_NAMES[gender]),
         rng.randint(45, 72),
         rng.choice(_OCCUPATIONS),
-        rng.choice(_STYLES),
+        f"{rng.choice(_STYLES)}, using {_FORMS[gender]} verb forms for themself",
+        gender,
     )

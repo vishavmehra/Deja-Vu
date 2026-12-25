@@ -41,10 +41,18 @@ function Loaded({ id, picker }: { id: string; picker: React.ReactNode }) {
   );
 }
 
+/** The gate used (docs/flow.md section 10), in words; any other rule is shown as stored. */
+function ruleText(rule: unknown): string | undefined {
+  if (rule === undefined || rule === null || typeof rule === "string") return rule ?? undefined;
+  const { gate_match, gate_near } = rule as { gate_match?: number; gate_near?: number };
+  return gate_match === undefined ? JSON.stringify(rule)
+    : `match at a score of ${gate_match} or more, near match from ${gate_near}`;
+}
+
 function Decision({ t }: { t: Trace }) {
   // The auditor's list also names decoys that corroborated a memory.
   const decoys = t.decoys ?? [...new Set(t.memories.map((m) => m.decoy_id))].sort();
-  const rule = (t.rule ?? { gate_match: t.gate_match, gate_near: t.gate_near }) as unknown;
+  const rule = ruleText(t.rule ?? (t.gate_match === undefined ? undefined : { gate_match: t.gate_match, gate_near: t.gate_near }));
   const stored = t.trace ?? t;
   const moves = t.moves_found ?? [...new Set(stored.moves?.flat())];
   const stages = Object.entries(stored.stage_ms ?? {});
@@ -75,7 +83,7 @@ function Decision({ t }: { t: Trace }) {
           />
         </>
       )}
-      <p className="muted">Rule: {typeof rule === "string" ? rule : JSON.stringify(rule)}</p>
+      {rule && <p className="muted">Rule: {rule}</p>}
 
       {stored.reason && <p>Reason: {stored.reason}</p>}
       {!!stored.session_ids?.length && <p className="muted">Sessions weighed: {stored.session_ids.join(", ")}</p>}

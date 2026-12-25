@@ -14,6 +14,8 @@ from tests.acceptance._support import ARREST, BANK, HELLO
 # A Hindi forward; the "Inspector Sharma" anchor is what the stand-in tagger reads.
 HINDI = "Inspector Sharma: आप डिजिटल अरेस्ट में हैं, किसी को न बताएं।"
 
+ROMANISED = "Inspector Sharma bol raha hoon. Aap arrest mein hain, kisi ko mat batana."
+
 
 def _reply(client: TestClient, text: str, lang: str = "en") -> str:
     return client.post("/check", json={"text": text, "lang": lang}).json()["reply"]
@@ -42,6 +44,21 @@ def test_m04_empty_text_still_ends_in_a_fixed_reply(mapped: TestClient) -> None:
 def test_m05_hindi_forward_gets_a_hindi_reply(mapped: TestClient) -> None:
     """M-05: "Hindi reply renders correctly in Devanagari"."""
     assert _reply(mapped, HINDI, "hi").startswith(replies.text("reply_match", "hi"))
+
+
+@pytest.mark.parametrize(
+    ("text", "lang"),
+    [(ARREST, "en"), (HINDI, "hi"), (ROMANISED, "hi-Latn")],
+    ids=["english", "devanagari", "romanised"],
+)
+def test_m05_reply_language_follows_the_forward(mapped: TestClient, text: str, lang: str) -> None:
+    """M-05 with no `lang` sent (design-doc 19.1, 21): the forward decides the language."""
+    body = mapped.post("/check", json={"text": text}).json()
+    payload = mapped.app.state.store.read_trace(body["check_id"]).payload
+    verdict = payload["verdict"]
+    assert (payload["lang"], verdict["state"]) == (lang, "match")
+    expected = replies.reply("match", verdict["family_id"], verdict["next_moves"], lang)
+    assert body["reply"] == expected
 
 
 def test_m06_meko_down_gives_the_cautionary_reply(

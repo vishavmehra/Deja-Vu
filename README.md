@@ -123,9 +123,9 @@ A small runner (`orchestrate/runner.py`) starts the agents in a fixed order and 
 
 1. **Decoys engage.** Each follows an assigned reaction: comply, question, refuse, stall, ask to verify, or mention family.
 2. **Turns become moves.** A local tagger labels each scammer turn with 12 persuasion moves such as "claims authority", "isolates" or "demands payment".
-3. **A second witness is required.** A private observation becomes shared only when a different decoy, talking to a different scammer identity, saw the same thing. One scammer identity can get at most 10 conversations promoted per day.
+3. **A second witness is required.** A private observation becomes shared only when a different decoy, talking to a different scammer identity, saw the same thing. Corroboration counts distinct chats. One scammer identity can get at most 10 conversations promoted per day; the rest are quarantined, and a quarantined observation's count is taken back at the next verifier run.
 4. **The next reaction is aimed.** A strategist picks the reactions most likely to reveal unmapped branches.
-5. **A person checks a chat.** The pasted text is tagged, compared with scam families and with models of genuine contacts, and answered with a fixed sentence.
+5. **A person checks a chat.** The pasted text is tagged, compared with scam families and with models of genuine contacts, and answered with a fixed sentence. If the person picks no language, the reply language follows the forward: Hindi for Devanagari or romanised Hindi, otherwise English.
 
 A matched reply in English starts like this:
 
@@ -145,11 +145,11 @@ It may add what came next in other chats like it. When nothing matches, it says 
 | Conversations | Each decoy session is saved as one conversation. The whole transcript is one turn, to save quota | `agents/decoy.py`, `adapters/meko/live.py` |
 | Private memory | One memory per unverified observation | `agents/cartographer.py`, `adapters/meko/_live_memory.py` |
 | Shared memory (promote) | `memory_promote` after corroboration. If an id is not promoted, a new shared memory is written instead | `agents/verifier.py` |
-| Learning (what is still missing) | A gap becomes a decoy assignment. **The gaps are computed by us** from stored edge counts; Meko's self-learning tools are not used | `agents/strategist.py`, `core/coverage.py` |
+| Learning (what is still missing) | A gap becomes a decoy assignment. The strategist asks Meko's self-learning status report for gaps and gives the moves it names a fresh start. Without a report it uses only gaps computed from our stored edge counts | `agents/strategist.py`, `core/coverage.py` |
 | Shared memory off (ablation) | Same decoys, no sharing | `bench/experiments.py` |
-| Search | `context_search`, queried with move names and never with the person's words, to pick candidate families | `agents/checker.py` |
+| Search | `context_search`, one per family datapack when a check finds moves, queried with move names and never with the person's words | `agents/checker.py` |
 | Artifacts | Versioned playbooks and evidence packets | `agents/librarian.py`, `agents/tracer.py` |
-| Decision traces | Structured records of why, plus one conversation turn per batch carrying `reasoning` and `plan` | `agents/auditor.py`, `adapters/meko/_live_tables.py` |
+| Decision traces | Structured records of why. Learning records also get one conversation turn per batch with `reasoning` and `plan`. A public check saves one memory and no turn | `agents/auditor.py`, `adapters/meko/_live_tables.py` |
 | Tables (families, edges, observations, entities, benchmark runs) | No SQL tool is documented, so rows are stored as batched tagged memories and aggregated on the client | `adapters/meko/store.py`, `adapters/meko/_live_tables.py` |
 | All tool calls | One adapter | `adapters/meko/client.py` |
 
@@ -167,7 +167,7 @@ The knowledge base is not used by any agent yet.
 
 Steps 1 to 4 need live Meko. To see the view without a key, run the console with sample data and select "Open the sample trace".
 
-1. Start the API with a `DV_CONSOLE_KEY` set (see [Full setup](#full-setup)).
+1. Start the API with a `DV_CONSOLE_KEY` of at least 16 characters (see [Full setup](#full-setup)).
 2. Check a chat from the check form or with `POST /check`. Note the `check_id`.
 3. Open the console, enter the console key, and open the Trace view (`http://localhost:5173/#/trace/<check_id>`).
 4. Read the state, the moves found, the model scores, the rule applied and the supporting memories with the decoys that learned them.
@@ -185,6 +185,7 @@ The checker stores the verdict, the tagged moves, the gate values and the ids of
 - **The forwarded text is not stored, searched or logged.** It is tagged and then dropped. Do not paste real personal details into this build.
 - **Entities carry no score.** A payout detail is recorded as "seen in a scam script", with evidence. It is not an accusation and triggers nothing by itself.
 - **Déjà Vu never contacts anyone first.** A message claiming that Déjà Vu has verified someone is not from this project.
+- **The second-witness rule is weaker than it looks in our runs.** Each simulated chat gets a fresh scammer identity, so the "different scammer identity" condition is not exercised by the simulation. With real scammers, identity would be much harder to establish.
 
 ## Results
 
@@ -249,10 +250,12 @@ These are design choices. Their effect has not been measured yet.
 - **A patient sender can tune a script** by watching for match against no-match. `match` and `near_match` reply identically and no score is returned, but this does not stop a determined adversary.
 - **Decoys can be fed false details.** Requiring a second witness reduces this but does not remove it. No human review tool or bank feed is built.
 - Hindi (including romanised) and English only. Text only, no live calls or screenshots.
-- A check accepts at most 10,000 characters. By default the API allows 10 checks a minute and 40 a day, across all users.
+- A check accepts at most 10,000 characters. By default one client gets 5 checks a minute and 10 a day, inside a total of 10 a minute and 40 a day for everyone. A demo may need these raised.
+- The limits are held in memory, per process. A restart resets them. Behind a proxy, start uvicorn with `--forwarded-allow-ips` set to the proxy's address, or everyone shares one allowance.
+- **Meko's free quota is small and lifetime.** Public checks add no metered conversation turns. Each saved check trace still costs one memory write, and each check that finds moves runs one metered context search per family datapack. None of this has been measured live.
 - The check reads Meko live. A production version would use a signed snapshot.
 - Official-advisory replies from a knowledge base are not built.
-- Meko's free tier expires artifacts 30 days after last access.
+- Meko's free tier expires artifacts 30 days after last access. `python -m tools.touch_artifacts` (Meko key) reads every stored playbook and evidence packet so they stay.
 - Not legally reviewed. **Do not point decoys at real people.**
 
 ### What is next
@@ -271,9 +274,9 @@ pytest -q
 ruff check .
 ```
 
-Tests that need a trained tagger or gold data are skipped without them. Live Meko tests are excluded by default.
+Tests that need a trained tagger or gold data are skipped without them.
 
-`tests/acceptance/` walks the P0 features one by one. Passing them offline uses stand-ins and is not a result. `python -m tools.check_boundaries` checks the layer walls in one command.
+`tests/acceptance/` covers acceptance tests AT-01 to AT-12. Passing them offline uses stand-ins and is not a result. Tests that call live Meko are marked `integration` and are left out unless you ask for them. `python -m tools.check_boundaries` checks the layer walls in one command.
 
 `tests/contracts/` turns the project's claims into checks. They fail if:
 
@@ -329,8 +332,10 @@ Get-Content .env | Where-Object { $_ -match '^\w+=.+' } | ForEach-Object { $k, $
 | `LLM_PROVIDER` and `<PROVIDER>_API_KEY` | `meta`, `nebius` or `google` |
 | `META_MODEL`, `NEBIUS_MODEL` or `GOOGLE_MODEL` | Model name for your provider |
 | `DV_ENTITY_SALT` | Any long random string, used to hash entity values |
-| `DV_CONSOLE_KEY` | A secret you choose. Without it every read route of the API is closed |
+| `DV_CONSOLE_KEY` | A secret you choose, at least 16 characters. If it is unset or shorter, every read route of the API is closed |
 | `DV_ALLOWED_ORIGINS` | `http://localhost:5173` for the local console |
+| `DV_CHECK_PER_CLIENT_MINUTE`, `DV_CHECK_PER_CLIENT_DAY` | Checks allowed for one client. Default 5 and 10 |
+| `DV_CHECK_PER_MINUTE`, `DV_CHECK_PER_DAY` | Checks allowed for all clients together. Default 10 and 40 |
 
 Leave `DV_ENV` unset or `dev`. The in-memory Meko stand-in refuses to run outside tests, so nothing can pass it off as live. `.env.example` lists the optional settings.
 
@@ -341,6 +346,7 @@ To try the pipeline, build the synthetic seed set and train on it:
 ```bash
 python -m tools.make_seed_set
 python -m tagger.train
+# optional (model key): python -m tools.prelabel batch.jsonl --out data/prelabel/batch.jsonl  (move suggestions to correct, not labels)
 ```
 
 The seed set (`dv-seed-templates-v4`) is synthetic and self-authored: a model wrote the templates in `tools/`. No accuracy claim may rest on it. The first run downloads the encoder from Hugging Face (about 460 MB in our local cache). Moves with too few calibration examples are printed as uncalibrated.
@@ -388,9 +394,14 @@ Use an empty datapack. The benchmark refuses a store that already has sessions, 
 
 ```bash
 python -m bench.run --quick --llm --seed 7
+python -m bench.stress --seed 7  # stress timings; live Meko only, --help for the background round
 ```
 
-On live Meko, output made without a language model is never a result, so the benchmark refuses it. Each simulated condition and seed is a separate run on its own empty datapack. `python -m bench.run --help` lists the conditions and `--aggregate`.
+On live Meko, output made without a language model is never a result, so the benchmark refuses it. Each simulated condition and seed is a separate run on its own empty datapack. `python -m bench.run --help` lists the conditions. `--aggregate` averages the saved seeds and stores the mean rows in the datapack. The `calib` condition measures the calibration split for tuning only and writes `calib_split_real.md`, apart from the test tables.
+
+`--quick` without `--llm` replays the saved transcripts of an earlier run and records nothing. `--recompute` rebuilds every row from the material saved in `scratch/bench_out/` (measurements such as times are copied, not remade) into `scratch/bench_out/replay/`. The benchmark also refuses any store that holds sample sessions.
+
+For the false-alarm figure, put real genuine messages in `data/negatives/` with `"source": "real"`. Synthetic ones are never counted.
 
 ### 6. API and console against live data
 
@@ -411,7 +422,7 @@ Type your `DV_CONSOLE_KEY` into the console. The API listens on `http://127.0.0.
 curl -X POST http://127.0.0.1:8000/check -H "Content-Type: application/json" -d '{"text":"<pasted chat>","lang":"en"}'
 ```
 
-`lang` is `en`, `hi` or `hi-Latn`. `POST /check` is public and rate limited. A successful call returns only `reply` and `check_id`; a refused one returns the fixed `reply` and a `code`. The read routes (`/check/{check_id}/trace`, `/families`, `/families/{family_id}/graph`, `/memory`, `/bench/latest`) need the `X-Console-Key` header.
+`lang` is optional: `en`, `hi` or `hi-Latn`. `POST /check` is public and rate limited. A successful call returns only `reply` and `check_id`; a refused one returns the fixed `reply` and a `code`. The read routes (`/check/{check_id}/trace`, `/families`, `/families/{family_id}/graph`, `/memory`, `/bench/latest`) need the `X-Console-Key` header. `/families` and `/memory` take `?page=` (from 1, 25 per page) and return `items`, `page` and `pages`.
 
 ## How we built it
 

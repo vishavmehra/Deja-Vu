@@ -38,15 +38,6 @@ def test_at_04_taxonomy_is_twelve_moves_and_six_classes() -> None:
 
 
 @needs_model
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "Seed-set tagger head: on the Appendix A forward only mv_authority and "
-        "mv_accusation clear TAG_MIN (block_verify, isolate and threat do not). Needs a "
-        "head trained on real gold data."
-    ),
-)
 def test_at_04_appendix_a_forward_gets_the_five_moves(offline: None) -> None:
     """AT-04: "Tag the Appendix A forward -> The five expected moves are above TAG_MIN"."""
     probs = get_tagger().tag(ARREST)

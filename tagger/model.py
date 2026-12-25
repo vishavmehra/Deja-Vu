@@ -17,20 +17,17 @@ import numpy as np
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 
+from core import config
 from core.taxonomy import MOVES
 from core.types import Move
 from tagger.normalise import normalise
-from tagger.split import MAX_EXTRA_SENTENCES, segments
+from tagger.split import tiers
 
 _LOG: Final = logging.getLogger(__name__)
 
 ENCODER_NAME: Final = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 ENCODER_REVISION: Final = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
 HEAD_PATH: Final = Path(__file__).resolve().parents[1] / "models" / "tagger_head.joblib"
-
-ENCODE_BATCH: Final = 128  # about 40% faster than the default 32 on 200 short lines
-HEAD_ALPHA: Final = 0.1  # regularisation strength of each logistic unit; initial, untuned
-MIN_CALIB_POSITIVES: Final = 5  # below this an isotonic fit is noise; leave raw
 
 
 class Encoder(Protocol):
@@ -54,7 +51,10 @@ class SentenceEncoder:
 
     def encode(self, texts: list[str]) -> np.ndarray:
         return self._model.encode(
-            texts, batch_size=ENCODE_BATCH, normalize_embeddings=True, show_progress_bar=False
+            texts,
+            batch_size=config.TAGGER_ENCODE_BATCH,
+            normalize_embeddings=True,
+            show_progress_bar=False,
         )
 
 
@@ -99,7 +99,10 @@ class MoveTagger:
                 units[move] = float(y[0])
             else:
                 unit = LogisticRegression(
-                    alpha=HEAD_ALPHA, class_weight="balanced", max_iter=1000, random_state=seed
+                    alpha=config.TAGGER_HEAD_ALPHA,
+                    class_weight="balanced",
+                    max_iter=1000,
+                    random_state=seed,
                 )
                 units[move] = unit.fit(x, y)
 
@@ -114,7 +117,7 @@ class MoveTagger:
             raw = tagger._raw([text for text, _ in calib])
             for i, move in enumerate(MOVES):
                 y = np.array([move in moves for _, moves in calib], dtype=int)
-                if MIN_CALIB_POSITIVES <= y.sum() < len(y):
+                if config.TAGGER_MIN_CALIB_POSITIVES <= y.sum() < len(y):
                     iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
                     tagger.calibrators[move] = iso.fit(raw[:, i], y)
         return tagger
@@ -128,18 +131,20 @@ class MoveTagger:
         return np.column_stack(columns)
 
     def tag_many(
-        self, texts: Sequence[str], max_sentences: int = MAX_EXTRA_SENTENCES
+        self, texts: Sequence[str], max_sentences: int = config.TAGGER_MAX_EXTRA_SENTENCES
     ) -> list[dict[Move, float]]:
         """One result per turn. A long turn gets, per move, the highest calibrated
-        probability over the whole text and each of its sentences (tagger/split.py).
-        `max_sentences` bounds the sentences tagged on top of the whole turns."""
+        probability over the whole text, its sentences and their clauses (tagger/split.py).
+        `max_sentences` bounds the parts tagged on top of the whole turns."""
         if not texts:
             return []
-        turns: list[list[str]] = []
+        turns = [[text] for text in texts]
         budget = max_sentences
-        for text in texts:
-            turns.append(segments(text)[: 1 + budget])
-            budget -= len(turns[-1]) - 1
+        # Every turn's sentences before any turn's clauses, so a budget cut drops clauses first.
+        for tier in zip(*(tiers(text) for text in texts), strict=True):
+            for turn, extra in zip(turns, tier, strict=True):
+                turn.extend(extra[:budget])
+                budget -= len(extra[:budget])
         # One encode call for everything: the encoder batches it.
         probs = self._raw([part for parts in turns for part in parts])
         for i, move in enumerate(MOVES):

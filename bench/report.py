@@ -5,16 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from bench.metrics import MEAN_SEED, TOKENISER, Row
+from bench.metrics import CALIB_PREFIX, MEAN_SEED, TOKENISER, TRUTH_NOTE, Row, shown
 from bench.readme_tables import readme_tables
 
 SIMULATED_LABEL = "simulated, self-authored scripts"
-TRUTH_NOTE = "truth is tagger-labelled, simulated, self-authored scripts"
+CALIB_LABEL = "real gold calib split, for tuning only, not a result"
 _TRUTH_METRICS = ("true_unseen_share", "missing_mass_error", "missing_mass")
 _COLOURS = ("#1b6ca8", "#c2410c", "#15803d", "#7e22ce")
 _W, _H, _PAD = 640, 360, 50
-_RATES = ("next_top1", "next_top3", "detection_rate", "false_alarm_rate")
-SMALL_N = 100  # below this a share is written as a count (evaluation.md 7.4)
 
 
 def one_source(rows: Sequence[Row]) -> str:
@@ -29,19 +27,12 @@ def label(source: str) -> str:
     return SIMULATED_LABEL if source == "simulated" else "real gold test split"
 
 
-def _value(row: Row) -> str:
-    """ "7 of 12" for a share over few cases; three decimals otherwise."""
-    count = row.value * row.n
-    rate = row.metric.partition("@")[0] in _RATES and "-minus-" not in row.condition
-    if rate and 0 < row.n < SMALL_N and abs(count - round(count)) < 1e-6:
-        return f"{round(count)} of {row.n}"
-    return f"{row.value:.3f}"
-
-
 def _notes(rows: Sequence[Row], source: str) -> list[str]:
     """What the reader has to be told beside the figures (evaluation.md 7, 9, 11, 12)."""
     notes = []
     metrics = {r.metric for r in rows}
+    if any(m.startswith("next_top") for m in metrics):
+        notes.append("A next turn with several moves is a hit if a guess is any one of them.")
     if source == "simulated":
         notes.append("Simulators are more consistent than people: treat as an upper bound.")
         if len({r.seed for r in rows}) == 1:
@@ -49,10 +40,17 @@ def _notes(rows: Sequence[Row], source: str) -> list[str]:
         if any(r.condition.startswith("shared_off") for r in rows):
             notes.append("Shared ON has more data per model because it shares.")
     else:
-        notes.append("The real set is small: too small for firm conclusions; read n.")
-        top1 = {r.condition.split(";")[0]: r.value for r in rows if r.metric == "next_top1"}
-        if top1.get("baseline_raw_llm", 0) > top1.get("move_model", 1):
-            notes.append("The raw-transcript LLM predicted the next move better than our model.")
+        notes += [
+            "The real set is small: too small for firm conclusions; read n.",
+            "Published cases are mostly completed frauds, so early refusals are missing.",
+            "Encoder or model pretraining may include public transcripts; this cannot be removed.",
+        ]
+        if "false_alarm_rate" in metrics:
+            notes.append("The false-alarm bound covers only the kinds of message we sampled.")
+        top1 = {r.condition.split(";")[0]: r for r in rows if r.metric == "next_top1"}
+        raw, ours = top1.get("baseline_raw_llm"), top1.get("move_model")
+        if raw and ours and raw.value > ours.value:
+            notes.append(_lost_to_raw(raw, ours))
     if failed := sum(r.value for r in rows if r.metric == "failed_lookups"):
         notes.append(f"{failed:.0f} raw-transcript LLM calls failed and count as misses.")
     if "detection_rate" in metrics and "false_alarm_rate" not in metrics:
@@ -60,16 +58,31 @@ def _notes(rows: Sequence[Row], source: str) -> list[str]:
     return notes
 
 
+def _lost_to_raw(raw: Row, ours: Row) -> str:
+    """The wording of evaluation.md section 12 (risk R-04)."""
+    return (
+        "On our small real test set, a language model reading raw transcripts predicted the "
+        f"next move better than our move model ({round(raw.value * raw.n)} of {raw.n} against "
+        f"{round(ours.value * ours.n)} of {ours.n}). We keep the move model for the checking "
+        "path because it uses no language model: it cannot be prompt-injected, it costs no "
+        "model tokens per check, and the same input gives the same answer. Those are design "
+        "properties, not an accuracy win."
+    )
+
+
 def table(rows: Sequence[Row]) -> str:
     source = one_source(rows)
+    calib = {r.condition.startswith(CALIB_PREFIX) for r in rows}
+    if len(calib) > 1:
+        raise ValueError("calibration and test rows never share a table")
     lines = [
-        f"### Results: {label(source)}",
+        f"### Results: {CALIB_LABEL if True in calib else label(source)}",
         "",
         "| run_id | seed | condition | metric | value | n | 95% interval | source |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     lines += [
-        f"| {r.run_id} | {r.seed} | {r.condition} | {r.metric} | {_value(r)} | {r.n} "
+        f"| {r.run_id} | {r.seed} | {r.condition} | {r.metric} | {shown(r)} | {r.n} "
         f"| [{r.ci_low:.3f}, {r.ci_high:.3f}] | {r.source} |"
         for r in rows
     ]
@@ -88,11 +101,14 @@ def curve_svg(rows: Sequence[Row], metric: str) -> str:
     source = one_source(rows)
     series: dict[str, list[tuple[int, float, float, float]]] = {}
     seeds = {r.seed for r in rows}
+    sizes: dict[str, tuple[int, int]] = {}  # series -> (last round, its n)
     for r in rows:
         name, _, tag = r.metric.partition("@r")
         if name == metric and tag and ";family=" not in r.condition:
             key = f"{r.condition} seed {r.seed}" if len(seeds) > 1 else r.condition
             series.setdefault(key, []).append((int(tag), r.value, r.ci_low, r.ci_high))
+            sizes[key] = max(sizes.get(key, (0, 0)), (int(tag), r.n))
+    same = f", seed {min(seeds)}" if len(seeds) == 1 and MEAN_SEED not in seeds else ""
     every = [p for points in series.values() for p in points]
     last = max((p[0] for p in every), default=1)
     top = max([1.0, *(p[1] for p in every)])
@@ -123,7 +139,8 @@ def curve_svg(rows: Sequence[Row], metric: str) -> str:
             parts.append(f'<polygon points="{" ".join(band)}" fill="{colour}" opacity="0.15"/>')
         path = " ".join(at(x, y) for x, y, _, _ in points)
         parts.append(f'<polyline points="{path}" fill="none" stroke="{colour}" stroke-width="2"/>')
-        parts.append(f'<text x="{_W - 260}" y="{36 + 14 * i}" fill="{colour}">{name}</text>')
+        legend = f"{name}{same}, n={sizes[name][1]}"
+        parts.append(f'<text x="{_W - 320}" y="{36 + 14 * i}" fill="{colour}">{legend}</text>')
     if metric.startswith(_TRUTH_METRICS):
         parts.append(f'<text x="{_PAD}" y="{_H - 8}">Note: {TRUTH_NOTE}.</text>')
     return "\n".join([*parts, "</svg>"]) + "\n"
@@ -134,6 +151,12 @@ def write(rows: Sequence[Row], out_dir: Path) -> list[Path]:
     lines and <metric>_mean_<source>.svg for the mean over seeds with its band."""
     out_dir.mkdir(parents=True, exist_ok=True)
     written = []
+    calib = [r for r in rows if r.condition.startswith(CALIB_PREFIX)]
+    for source in sorted({r.source for r in calib}):
+        path = out_dir / f"calib_split_{source}.md"
+        path.write_text(table([r for r in calib if r.source == source]), encoding="utf-8")
+        written.append(path)
+    rows = [r for r in rows if not r.condition.startswith(CALIB_PREFIX)]
     for source in sorted({r.source for r in rows}):
         mine = [r for r in rows if r.source == source]
         path = out_dir / f"tables_{source}.md"

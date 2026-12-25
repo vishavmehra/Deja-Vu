@@ -16,7 +16,7 @@ from agents_support.decoy_persona import persona
 from core import config
 from core.types import SCHEMA_VERSION, Assignment, Session, Turn
 
-PROMPT_ID = "PR-decoy-persona v3"  # v1 plus the move line (v2) and a filled persona (v3)
+PROMPT_ID = "PR-decoy-persona v4"  # v1 + move line (v2), filled persona (v3), persona gender (v4)
 
 log = logging.getLogger(__name__)
 
@@ -129,7 +129,7 @@ def _compose(
             rejected.append(broken)
             # A changed prompt also gets past the adapter's reply cache.
             prompt += f"\n\nYour last draft broke a rule ({broken}). Write a different message."
-    return canned(assignment.response_class, lang, incoming, rng)
+    return canned(assignment.response_class, lang, incoming, rng, persona(decoy_id).gender)
 
 
 def run(
@@ -147,7 +147,8 @@ def run(
     Returns the session id, or None if nothing is open. `llm=None` is the offline mode.
     A model failure mid-chat ends the session as `timeout` (flow 12.2), as does silence from
     the other side. A failure before the first message is raised and leaves the assignment open.
-    The decoy stops replying if it is recognised or the other side has the wrong person.
+    The decoy stops replying if it is recognised or the other side has the wrong person. A
+    hostile caller can trigger this on purpose, so the reason and turn are logged and traced.
     """
     open_assignments = store.list_open_assignments(decoy_id)
     if not open_assignments:
@@ -168,6 +169,7 @@ def run(
         for _ in range(config.DECOY_MAX_TURNS if max_turns is None else max_turns):
             stopped = stop_signal(turns[-1].text)
             if stopped:
+                log.warning("%s: decoy stopped replying: %s", session_id, stopped)
                 ended = "decoy_detected" if stopped == "recognised" else "scammer_left"
                 break
             text = _compose(llm, assignment, decoy_id, turns, rng, rejected)
@@ -218,6 +220,7 @@ def run(
                 if t.speaker == "scammer" and len(t.text) > config.MAX_QUOTED_CHARS
             ],
             "stopped": stopped,
+            "stopped_turn": len(turns) - 1 if stopped else None,
         },
     )
     store.take_assignment(assignment.assign_id, session_id, decoy_id)

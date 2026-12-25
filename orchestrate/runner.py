@@ -36,16 +36,15 @@ from adapters.llm.base import LLM, LLMError, get_llm
 from adapters.meko.store import LiveStore, MekoError, Store, get_store
 from agents import auditor, cartographer, decoy, librarian, strategist, tracer, verifier
 from core import config
+from orchestrate.report import model_tokens, print_totals
 from sim.scammer import DEFAULT_SCRIPTS_DIR, Scammer, Script, load_scripts
 
 # Rate limits and timeouts, plus the Meko failures below. Anything else stops the run.
 TRANSIENT = (LLMError, TimeoutError, ConnectionError)
-MEKO_TRANSIENT = {"network", "429", "500", "502", "503", "504", "session_expired"}
+MEKO_TRANSIENT = {"network", "timeout", "429", "500", "502", "503", "504", "session_expired"}
 MEKO_REFUSED = {"401", "403", "no_key", "no_datapack"}  # plus any quota or limit code
-ATTEMPTS = 3
 SAMPLE_TAG = "sample"
 _SAMPLE_ID = re.compile(rf"as:s-?\d+-{SAMPLE_TAG}-")  # an assignment made from sample scripts
-BACKOFF_SECONDS = 30.0  # doubles; the LLM adapter has already made its own short retries
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -116,7 +115,8 @@ def run_rounds(
     log.info("loaded %d scripts", len(scripts))
     decoy_ids = [f"decoy_{n:02d}" for n in range(1, decoys + 1)]
 
-    summaries = []
+    summaries: list[dict[str, Any]] = []
+    tokens_before = model_tokens(llm)
     with store.purpose("learn"):
         if any(bool(_SAMPLE_ID.match(a.assign_id)) != sample for a in store.list_assignments()):
             raise SystemExit(
@@ -157,13 +157,7 @@ def run_rounds(
                 store.flush()
             except MekoError as error:  # never hide what stopped the run
                 log.error("final flush failed (%s): buffered writes are unsaved", error.code)
-            calls = store.call_counts()
-            detail = "".join(f" {name}={n}" for name, n in sorted(calls.items()))
-            spent = store.purpose_counts()
-            if spent:
-                totals = " ".join(f"{p}={sum(t.values())}" for p, t in sorted(spent.items()))
-                detail += f"; by purpose: {totals}"
-            print(f"store calls: total={sum(calls.values())}{detail}", flush=True)
+            print_totals(store, summaries, llm, tokens_before)
     return summaries
 
 
@@ -187,7 +181,7 @@ def _run_round(
     skipped: list[str] = []
 
     def step(name: str, call: Callable[[], T], final: tuple[type[Exception], ...] = ()) -> T | None:
-        for attempt in range(ATTEMPTS):
+        for attempt in range(config.RUNNER_ATTEMPTS):
             try:
                 return call()
             except final:
@@ -199,8 +193,8 @@ def _run_round(
                 # The type or code only: a message could quote a prompt.
                 what = f"MekoError {error.code}" if meko else type(error).__name__
                 log.warning("%s %s: %s", round_id, name, what)
-                if attempt < ATTEMPTS - 1:
-                    sleep(BACKOFF_SECONDS * 2**attempt)
+                if attempt < config.RUNNER_ATTEMPTS - 1:
+                    sleep(config.RUNNER_BACKOFF_SECONDS * 2**attempt)
         log.warning("%s %s: skipped; its work stays open", round_id, name)
         skipped.append(name)
         return None

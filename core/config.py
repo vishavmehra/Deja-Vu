@@ -27,6 +27,10 @@ CHECK_MAX_LINES = 20
 CHECK_MAX_SENTENCES = 32
 DV_CHECK_PER_MINUTE = 10  # global cap on checks per minute, per process (env override in api/)
 DV_CHECK_PER_DAY = 40  # global cap on checks per day; resets on restart (env override in api/)
+DV_CHECK_PER_CLIENT_MINUTE = 5  # cap per client per minute, below the global cap (env override)
+DV_CHECK_PER_CLIENT_DAY = 10  # cap per client per day (env override in api/)
+MIN_CONSOLE_KEY_CHARS = 16  # a shorter console key leaves the console routes off
+CONSOLE_KEY_FAILS_PER_MINUTE = 10  # wrong console keys per client before lockout
 
 # --- Corroboration, influence and entities (section 4) ---
 CORROBORATION_MIN = 2  # independent decoys needed to promote
@@ -54,7 +58,14 @@ ACK_BUDGET_S = 2  # time to "Received. Checking."
 CHECK_BUDGET_S = 5  # end-to-end check, p95, text
 TAG_BUDGET_MS = 50  # tagger, per turn, CPU
 ALIGN_BUDGET_MS = 100  # alignment of 30 turns against 10 models
+CHECK_STORE_BUDGET_S = CHECK_BUDGET_S - 1  # store deadline on the check path, leaves 1 s to tag
 RAW_RETENTION_HOURS = 24  # how long raw forwards are kept (P1)
+API_PAGE_SIZE = 25  # items per page on the console list routes, to keep responses small
+API_RATE_WINDOW_S = 60.0  # sliding window of the per-minute rate limits
+API_MAX_CLIENTS = 10_000  # clients tracked; past this the least recently seen is forgotten
+API_MAX_TEXT_CHARS = 10_000  # longest forwarded text, a long pasted chat (web form mirrors it)
+# The longest accepted text is under this even when every character is JSON \u-escaped.
+API_MAX_BODY_BYTES = 64 * 1024
 
 # --- Learning plane limits (decoy, simulator, runner) ---
 # "no number in docs": the value was chosen in code; docs name the limit or nothing at all.
@@ -66,3 +77,61 @@ MAX_REPLY_CHARS = 300  # decoy reply length (prompts.md decoy validator "length 
 MAX_REPLY_SENTENCES = 2  # decoy reply (prompts.md decoy prompt: at most 2 sentences)
 SIM_MAX_TURNS = 20  # simulator: scammer messages per conversation (no number in docs)
 MAX_STORE_CALLS = 5000  # runner stops and asks after this many Meko calls (performance.md 4.6)
+SIM_MAX_SENTENCES = 3  # per model-written scammer message; the code enforces it, not the model
+
+# --- Adapters (Meko client and store, language-model transport) ---
+MEKO_ATTEMPTS = 3  # tries per Meko request when no deadline is set; under one there is one try
+MEKO_MEMORY_PAGE = 100  # memories per listing page; the real maximum is unverified (U-05)
+MEKO_CONVERSATION_PAGE = 200  # conversations per listing page; maximum unverified (U-05)
+MEKO_SEARCH_LIMIT = 20  # results per search; above 10, as table records crowd the bucket
+MEKO_HTTP_TIMEOUT_S = 60.0  # one Meko request when no deadline is set
+MEKO_CONNECT_TIMEOUT_S = 10.0  # opening the connection to Meko
+MEKO_RETRY_BACKOFF_S = 0.5  # first wait before a retry; doubles each time
+MEKO_MAX_FILE_BYTES = 5 * 1024 * 1024  # documented per-file limit; the fake enforces it too
+# A 5 MB artifact is about 7 MB of base64, and the MCP envelope may carry it twice.
+MEKO_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MEKO_MAX_ENVELOPE_CHARS = 16_000  # our cap on one table record, so it never grows unbounded
+LLM_MAX_RETRIES = 4  # retries after a rate limit or transient server error
+LLM_BACKOFF_SECONDS = 2.0  # first retry wait; doubles each time
+LLM_MAX_WAIT_SECONDS = 60.0  # longest retry wait, also applied to a server's Retry-After
+LLM_TIMEOUT_SECONDS = 60.0  # HTTP timeout of one provider request
+
+# --- Tagger (training, sentence splitting, language detection) ---
+TAGGER_HEAD_ALPHA = 0.1  # regularisation strength of each logistic unit; initial, untuned
+TAGGER_MIN_CALIB_POSITIVES = 5  # below this an isotonic fit is noise; leave raw
+TAGGER_LONG_TURN_CHARS = 80  # turns longer than this are also tagged sentence by sentence
+TAGGER_MAX_EXTRA_SENTENCES = 64  # cap on extra sentences tagged on the learning plane
+TAGGER_MIN_CLAUSE_WORDS = 3  # shortest clause scored alone; shorter ("Sir,") carries no move
+TAGGER_MIN_MARKERS = 2  # fewer than this many Hindi words reads as English ...
+TAGGER_MIN_SHARE = 0.5  # ... unless they are at least this share of a short text
+TAGGER_ENCODE_BATCH = 128  # encoder batch; about 40% faster than 32 on 200 short lines
+
+# --- Benchmark and runner ---
+BENCH_ALPHA_MIN_POSITIVES = 10  # fewer positives than this marks a move's agreement as thin
+RUNNER_ATTEMPTS = 3  # tries per session before the runner gives up on it
+RUNNER_BACKOFF_SECONDS = 30.0  # first wait before retrying a session; doubles each time
+
+# --- Benchmark harness (bench/) ---
+BENCH_QUICK_SESSIONS = 20  # sessions of a --quick run, in place of SESSIONS_TARGET
+BENCH_QUICK_DECOYS = 5  # most parallel decoys in a --quick run
+BENCH_EVAL_PER_FAMILY = 40  # evaluation conversations per scam family
+BENCH_QUICK_EVAL_PER_FAMILY = 10  # the same in a --quick run
+BENCH_POOLED_NEIGHBOURS = 10  # pooled baseline: turns whose successors vote
+BENCH_RAW_TRANSCRIPTS = 3  # raw-transcript baseline: transcripts put in front of the model
+BENCH_TAG_RUNS = 200  # tagger latency samples (performance.md 6)
+BENCH_CHECK_RUNS = 20  # timed checks; performance.md 6.2 asks for at least 20
+BENCH_ECE_BINS = 10  # probability bins of the expected calibration error
+BENCH_SMALL_N = 100  # below this a share is written as a count (evaluation.md 7.4)
+
+# --- Stress scenario (bench/stress.py) ---
+BENCH_STRESS_TURNS = 30  # turns per fragment, one per line
+BENCH_STRESS_DEVANAGARI_TURNS = BENCH_STRESS_TURNS // 2  # of those, Hindi in Devanagari
+BENCH_STRESS_HINGLISH_TURNS = 8  # of those, Roman Hindi; the rest are English
+BENCH_STRESS_MODELS = 10  # scam families plus hard negatives
+BENCH_STRESS_CONCURRENT_CHECKS = 3  # checks submitted together in one run
+BENCH_STRESS_RUNS = 20  # runs of the scenario; performance.md 6.2 asks for at least 20
+BENCH_STRESS_BACKGROUND_DECOYS = 6  # decoys of the learning round running beside the checks
+# The injected timeout uses up the whole store deadline.
+BENCH_STRESS_INJECTED_TIMEOUT_S = CHECK_STORE_BUDGET_S
+BENCH_STRESS_MEMORY_BUDGET_MB = 1536  # tagger process memory budget (performance.md 2.3)
+BENCH_STRESS_MAX_EDGE_ROWS = 864  # edge rows per family (performance.md 2.3)

@@ -1,28 +1,29 @@
 """Meko over plain HTTP: MCP tools and the Datapack REST API (wire details in _transport.py).
 
-The only file that names Meko tools or endpoints. Everything here comes from the public docs
-(research file `scratch/meko-reference.md`); NOTHING has been run against a live account.
+This file and `_client_extras.py` are the only ones that name Meko tools or endpoints.
+Everything here comes from the public docs (research file `scratch/meko-reference.md`); NOTHING
+has been run against a live account.
 The key is read from the environment here, and is never logged or put in a message.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 from typing import Any
 
-from adapters.meko._transport import MekoError, Transport
+from adapters.meko._client_extras import ClientExtras
+from adapters.meko._transport import MekoError, reply_rows
+from core import config
 
+# VERIFY IN MEKO: the MCP and REST base URLs below (documented, never called)
 MCP_URL = "https://mcp.mekodata.ai/mcp"
 REST_URL = "https://api.mekodata.ai/api/v1"
-USER_AGENT = "deja-vu/0.1"  # Meko rejects requests without one
-# VERIFY IN MEKO: max page sizes of the memory and conversation listings (U-05)
-MEMORY_PAGE = 100
-CONVERSATION_PAGE = 200
+# VERIFY IN MEKO: requests without a User-Agent header are rejected, and any value is accepted
+USER_AGENT = "deja-vu/0.1"
 
 
-class MekoClient(Transport):
+class MekoClient(ClientExtras):
     def __repr__(self) -> str:
         return f"MekoClient(calls={sum(self.calls.values())})"
 
@@ -36,14 +37,13 @@ class MekoClient(Transport):
         return {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
 
     def list_tools(self) -> list[dict]:
-        self._count("tools/list")
-        return self._request("tools/list", {})["tools"]
+        return self._request("tools/list", {}, count=["tools/list"])["tools"]
 
     def call(self, tool: str, args: dict[str, Any]) -> Any:
         """One tool call. `None` arguments are left out (Meko refuses unknown arguments)."""
-        self._count(tool)
         args = {k: v for k, v in args.items() if v is not None}
-        result = self._request("tools/call", {"name": tool, "arguments": args})
+        params = {"name": tool, "arguments": args}
+        result = self._request("tools/call", params, count=[tool])
         content = result.get("content") or [{}]
         text = content[0].get("text", "")
         try:
@@ -53,16 +53,16 @@ class MekoClient(Transport):
             # is kept, because later lines can echo our argument values.
             first = text.splitlines()[0][:160] if text else "empty reply"
             raise MekoError(f"{tool}: {first}", "bad_reply") from None
-        if isinstance(data, dict) and data.get("error"):
-            code = str(data["error"])[:80]
+        # an error, or a reply that is only a `detail` (the official skill: "error-shaped")
+        if isinstance(data, dict) and (data.get("error") or set(data) == {"detail"}):
+            code = str(data.get("error") or "detail")[:80]
             raise MekoError(f"{tool} failed: {code}", code)
         if result.get("isError"):
             raise MekoError(f"{tool} failed", "is_error")
         return data
 
     def rest(self, method: str, path: str, **kwargs: Any) -> Any:
-        self._count(f"REST {method}")
-        response = self._send(method, REST_URL + path, **kwargs)
+        response = self._send(method, REST_URL + path, count=[f"REST {method}"], **kwargs)
         try:
             body = response.json()
         except ValueError:
@@ -94,6 +94,8 @@ class MekoClient(Transport):
         reasoning: str | None = None,
         plan: list[str] | None = None,
     ) -> None:
+        # VERIFY IN MEKO: the parameter names of conversation_add_message (input, output, seed,
+        # reasoning, plan), and that a repeated seed does not store the turn twice
         args = {
             "conversation_id": conversation_id,
             "input": user_text,
@@ -108,6 +110,7 @@ class MekoClient(Transport):
             self.call("conversation_add_message", args)
         except MekoError as error:
             # documented race right after create; the seed makes the retry safe
+            # VERIFY IN MEKO: the race is reported with the codes not_found / agent_id_mismatch
             if error.code not in {"not_found", "agent_id_mismatch"}:
                 raise
             self._sleep(1.0)
@@ -115,13 +118,17 @@ class MekoClient(Transport):
 
     def conversations(self, pack: str) -> list[dict]:
         found: list[dict] = []
+        # VERIFY IN MEKO: conversation_list takes limit and offset, and replies with its rows
+        # under `conversations` and a `has_more` flag
         while True:
             data = self.call(
                 "conversation_list",
-                {"datapack_id": pack, "limit": CONVERSATION_PAGE, "offset": len(found)},
+                # VERIFY IN MEKO: max page size of the conversation listing (U-05)
+                {"datapack_id": pack, "limit": config.MEKO_CONVERSATION_PAGE, "offset": len(found)},
             )
-            found += data.get("conversations", [])
-            if not data.get("has_more") or not data.get("conversations"):
+            rows = reply_rows("conversation_list", data, "conversations")
+            found += rows
+            if not data.get("has_more") or not rows:
                 return found
 
     def turns(self, pack: str, conversation_id: str, agent_id: str | None) -> list[dict]:
@@ -169,10 +176,12 @@ class MekoClient(Transport):
                     "conversation_id": conversation_id,
                     "datapack_id": pack,
                     "page": page,
-                    "page_size": MEMORY_PAGE,
+                    # VERIFY IN MEKO: max page size of the memory listing (U-05)
+                    "page_size": config.MEKO_MEMORY_PAGE,
                 },
             )
-            rows = data.get("memories") or data.get("results") or []
+            # VERIFY IN MEKO: the list is `memories` and each row's text is `data`
+            rows = reply_rows("memory_get_all", data, "memories", "results")
             texts += [r.get("data") or r.get("memory") or "" for r in rows]
             if page >= data.get("total_pages", 1) or not rows:
                 return texts
@@ -198,6 +207,8 @@ class MekoClient(Transport):
         self, pack: str, conversation_id: str, query: str, agent_id: str | None, limit: int
     ) -> dict:
         """The whole reply: `results` buckets plus `match_quality` (U-02)."""
+        # VERIFY IN MEKO: the context_search parameters (query, conversation_id, agent_id,
+        # datapack_id, limit) and that `results` is an object of buckets
         data = self.call(
             "context_search",
             {
@@ -230,139 +241,8 @@ class MekoClient(Transport):
         """Unpromoted memories only; agent_id does not filter (documented)."""
         # VERIFY IN MEKO: similarity floor 0.2 and the row shape
         reply = self._scoped("memory_search", pack, conversation_id, query=query, limit=limit)
-        return reply.get("results") or []
+        return reply_rows("memory_search", reply, "results")
 
     def get_memory(self, pack: str, conversation_id: str, memory_id: str) -> Any:
         # VERIFY IN MEKO: reply shape, and whether a promoted memory is still returned
         return self._scoped("memory_get_by_id", pack, conversation_id, memory_id=memory_id)
-
-    # --- knowledge base ---
-    def search_knowledge(
-        self, pack: str, conversation_id: str, query: str, agent_id: str | None, limit: int
-    ) -> list[dict]:
-        """Uploaded files and promoted memories."""
-        # VERIFY IN MEKO: row shape; datapack_id has no default
-        reply = self._scoped(
-            "knowledgebase_search",
-            pack,
-            conversation_id,
-            query=query,
-            agent_id=agent_id,
-            limit=limit,
-        )
-        return reply.get("results") or []
-
-    def document_status(self, pack: str, conversation_id: str, key: str) -> dict:
-        # VERIFY IN MEKO: states awaiting_upload, indexing, completed, failed, abandoned, oversized
-        return self._scoped(
-            "knowledgebase_document_status", pack, conversation_id, document_key=key
-        )
-
-    # --- self-learning: datapack owner or maintainer only ---
-    # VERIFY IN MEKO: U-02, on the free plan, and every reply shape (undocumented)
-    def learning_status(self, pack: str, conversation_id: str) -> dict:
-        return self._scoped("selflearning_status", pack, conversation_id)
-
-    def learning_query_log(self, pack: str, conversation_id: str, band: str = "low") -> dict:
-        return self._scoped("selflearning_query_log", pack, conversation_id, band=band)
-
-    def learning_shortfalls(self, pack: str, conversation_id: str, todo_id: str) -> dict:
-        return self._scoped("selflearning_shortfalls", pack, conversation_id, todo_id=todo_id)
-
-    def learning_verify(self, pack: str, conversation_id: str, log_id: str) -> dict:
-        return self._scoped("selflearning_verify", pack, conversation_id, log_id=log_id)
-
-    # --- datapack setup ---
-    # VERIFY IN MEKO: all need a real conversation id; reply shapes
-    def create_datapack(self, conversation_id: str, name: str) -> str:
-        args = {"name": name, "conversation_id": conversation_id}
-        return self.call("datapack_create", args)["datapack_id"]
-
-    def list_datapacks(self, conversation_id: str) -> Any:
-        return self.call("datapack_list", {"conversation_id": conversation_id})
-
-    def describe_datapack(self, pack: str, conversation_id: str) -> dict:
-        return self._scoped("datapack_describe", pack, conversation_id)
-
-    # --- artifacts and knowledge ---
-    def put_artifact(
-        self, pack: str, conversation_id: str, agent_id: str, name: str, data: bytes, mime: str
-    ) -> str:
-        reply = self.call(
-            "artifact_put",
-            {
-                "filename": name,
-                "content_base64": base64.b64encode(data).decode(),
-                "content_type": mime,
-                "conversation_id": conversation_id,
-                "datapack_id": pack,
-                "agent_id": agent_id,
-            },
-        )
-        return reply["content_hash"]
-
-    def get_artifact(self, pack: str, conversation_id: str, content_hash: str) -> bytes:
-        """KeyError if Meko does not know the hash."""
-        try:
-            reply = self.call(
-                "artifact_get",
-                {
-                    "content_hash": content_hash,
-                    "conversation_id": conversation_id,
-                    "datapack_id": pack,
-                },
-            )
-            encoded = reply.get("content_base64")
-            if not encoded:  # large files: the MCP server writes a file on its side, use REST
-                reply = self.rest("GET", f"/datapacks/{pack}/artifacts/{content_hash}")
-                encoded = reply.get("content_base64") or reply["content_base64_large"]
-        except MekoError as error:
-            # VERIFY IN MEKO: error codes for an unknown or expired artifact
-            if error.code.lower() in {"not_found", "404", "artifact_expired", "artifact_deleted"}:
-                raise KeyError(content_hash) from None
-            raise
-        return base64.b64decode(encoded)
-
-    def upload_document(
-        self,
-        pack: str,
-        conversation_id: str,
-        agent_id: str,
-        name: str,
-        data: bytes,
-        content_hash: str,
-    ) -> str:
-        """Returns the document key."""
-        reply = self.call(
-            "knowledgebase_upload_document",
-            {
-                "filename": name,
-                "size": len(data),
-                "content_hash": content_hash,
-                "conversation_id": conversation_id,
-                "content_head_base64": base64.b64encode(data[:3072]).decode(),
-                "datapack_id": pack,
-                "agent_id": agent_id,
-            },
-        )
-        if not reply.get("already_uploaded"):
-            # presigned URL: no Authorization header; the file part goes last
-            response = self._send(
-                "POST",
-                reply["url"],
-                auth=False,
-                data=reply["fields"],
-                files={"file": (name, data)},
-            )
-            if response.status_code >= 300:
-                raise MekoError(f"upload failed: HTTP {response.status_code}", "upload")
-        return reply["key"]
-
-    def decision_trace(self, pack: str, conversation_id: str, message_id: str) -> Any:
-        """REST only. VERIFY IN MEKO: U-07, the response shape is undocumented. Used by the
-        spike; the store reads its own trace records instead."""
-        return self.rest(
-            "GET",
-            f"/datapacks/{pack}/conversations/{conversation_id}/messages/{message_id}"
-            "/decision-trace",
-        )

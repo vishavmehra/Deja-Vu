@@ -10,13 +10,11 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 
-from bench.experiments import make_row
-from bench.metrics import Row
+from bench.metrics import Row, make_row
 from core import config
 from core.taxonomy import MOVES
 
 LANGUAGES = ("en", "hi", "hi-Latn")
-ECE_BINS = 10
 
 
 def macro_f1(truth: np.ndarray, probs: np.ndarray) -> tuple[float, list[int]]:
@@ -32,8 +30,8 @@ def macro_f1(truth: np.ndarray, probs: np.ndarray) -> tuple[float, list[int]]:
 
 def ece(truth: np.ndarray, probs: np.ndarray) -> float:
     """One move: |mean probability - observed frequency| over 10 bins, weighted by size."""
-    bins = np.minimum((probs * ECE_BINS).astype(int), ECE_BINS - 1)
-    gap = np.bincount(bins, weights=probs - truth, minlength=ECE_BINS)
+    bins = np.minimum((probs * config.BENCH_ECE_BINS).astype(int), config.BENCH_ECE_BINS - 1)
+    gap = np.bincount(bins, weights=probs - truth, minlength=config.BENCH_ECE_BINS)
     return float(np.abs(gap).sum() / len(probs))
 
 
@@ -108,7 +106,8 @@ def tagger_rows(records: Sequence[dict], tagger: object, run_id: str, seed: int)
         add(f"ece_mean.{language}", sessions,
             lambda x: float(np.mean([ece(x[:, i, 0], x[:, i, 1]) for i in range(len(MOVES))])),
             n)  # fmt: skip
-        rows.append(make_row(run_id, seed, condition, f"moves_averaged.{language}",
+        named = f"{condition};no_positives={','.join(left_out)}" if left_out else condition
+        rows.append(make_row(run_id, seed, named, f"moves_averaged.{language}",
                              len(scored), n, source="real"))  # fmt: skip
     if everything:
         n = sum(len(t) for t in everything)

@@ -7,8 +7,9 @@ store lists every memory and replays the rows in `seq` order. The same `_apply` 
 and replay, so "first write wins" and "counted once per key" hold across restarts. Reads never
 search (quota) and never touch the network once loaded.
 
-Threads: one re-entrant lock guards state, buffer and load. `flush()` takes the rows out under
-it and sends them outside it, so a check never waits behind an upload.
+Threads: one re-entrant lock guards state and buffer. `flush()` takes the rows out under it and
+sends them outside it, and `refresh()` reads outside it and only folds under it, so a check never
+waits behind an upload or another check's read. Only the very first load holds it on the network.
 
 The table rules themselves are reused from `_fake_tables.FakeTables` (pure dict logic), so the
 fake and the live store cannot drift apart.
@@ -27,6 +28,7 @@ from typing import Any
 from adapters.meko._fake_tables import FakeTables
 from adapters.meko.client import MekoClient, MekoError
 from adapters.meko.records import BenchmarkRow, EdgeRow, Family, GraphVersionRow, StartRow
+from core import config
 from core.types import (
     SCHEMA_VERSION,
     Assignment,
@@ -38,9 +40,8 @@ from core.types import (
 )
 
 STORE_AGENT = "dv-store"
-# Our own cap so one record never grows without bound.
 # VERIFY IN MEKO: the real size limit of a memory (NOT IN DOCS)
-MAX_ENVELOPE_CHARS = 16_000
+MAX_ENVELOPE_CHARS = config.MEKO_MAX_ENVELOPE_CHARS
 
 
 def dumps(value: Any) -> str:
@@ -116,22 +117,45 @@ class LiveTables(FakeTables):
     # --- fold and flush ---
     @locked
     def _load(self) -> None:
-        if self._loaded:
-            return
+        if not self._loaded:
+            self._fold(self._fetch())
+
+    def _fetch(self) -> list[dict]:
+        """Every saved row. Network only, no state read or written, so no lock is needed."""
         rows: list[dict] = []
-        for pack in self._all_packs():
+        packs = self._all_packs()
+        if self.client.current_purpose == "check" and self._loaded:
+            # A check refresh leaves out the intel pack (entities and check traces, which a
+            # check never reads), so public checks do not make later checks slower. A first
+            # load reads everything, or intel would stay missing.
+            needed = {self._pack("ops"), *self._family_packs()}
+            if os.environ.get("MEKO_DATAPACK_NEGATIVES", "").strip():
+                needed.add(self._pack("negatives"))
+            packs = [p for p in packs if p in needed]
+        for pack in packs:
             for text in self.client.memories(pack, self._anchor(pack)):
                 if not text.startswith('{"dv_table"'):
                     continue  # per-observation memories and Meko's own extracted facts
                 envelope = json.loads(text)
                 check_schema_version(envelope["schema_version"])
                 rows += envelope["rows"]
+        return rows
+
+    @locked
+    def _fold(self, rows: list[dict]) -> None:
+        """Apply fetched rows. Rows already applied are skipped, so any order of calls works."""
         for row in sorted(rows, key=lambda r: r["seq"]):
             self._seq = max(self._seq, row["seq"])
+            # a newer schema still refuses the whole load (technical-doc 3.4)
+            for arg in row["a"]:
+                if isinstance(arg, dict) and "schema_version" in arg:
+                    check_schema_version(arg["schema_version"])
             try:
                 self._apply(row)
             except KeyError:
                 pass  # its parent row was never flushed
+            except ValueError:  # one bad record (unknown move name) is refused alone
+                self._skip(row["op"], dumps(row["k"]))
         self._loaded = True
 
     @locked
@@ -209,7 +233,7 @@ class LiveTables(FakeTables):
             conversation,
             agent_id,
             f"decision log {key}",
-            dumps(ids),
+            dumps({"schema_version": SCHEMA_VERSION, "trace_ids": ids}),
             key,
             reasoning=f"{', '.join(agents)} recorded {len(rows)} decision(s): "
             f"{', '.join(actions)}.",

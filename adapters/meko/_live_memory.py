@@ -6,21 +6,18 @@ import json
 import logging
 from dataclasses import replace
 
-from adapters.meko._fake_tables import checked
+from adapters.meko._fake_tables import checked, validated
 from adapters.meko._live_tables import LiveTables, dumps, locked
 from adapters.meko.client import MekoError
 from adapters.meko.records import SearchHit, SearchMeta
 from core import config
-from core.types import Observation, check_schema_version, from_dict, to_dict
+from core.types import Observation, from_dict, to_dict
 
 log = logging.getLogger(__name__)
 
-# VERIFY IN MEKO: max `limit`. Above the default 10 because our table records are memories
-# too and can crowd the private bucket.
-SEARCH_LIMIT = 20
-# `search` is only used by the check path. All its calls share this deadline, one second under
-# the end-to-end budget to leave room for tagging, alignment and the reply.
-CHECK_PATH_BUDGET_S = config.CHECK_BUDGET_S - 1
+# VERIFY IN MEKO: max search `limit` (config.MEKO_SEARCH_LIMIT)
+# `search` is only used by the check path. All its calls share one deadline,
+# config.CHECK_STORE_BUDGET_S.
 PROMOTE_REFUSED = {"datapack_access_denied", "read_only_access", "403"}
 
 
@@ -29,7 +26,7 @@ class LiveMemory(LiveTables):
     def add_private(self, obs: Observation, agent_id: str) -> str:
         if obs.status != "private":
             raise ValueError("add_private takes private observations only (I-11)")
-        check_schema_version(obs.schema_version)
+        validated(obs)  # before the memory is sent
         self._load()
         if obs.obs_id in self._observations:
             return obs.obs_id
@@ -158,10 +155,10 @@ class LiveMemory(LiveTables):
     ) -> list[SearchHit]:
         """One metered context search per datapack searched (default: the family packs).
         `datapack` is a name (ops, a family id) or a datapack id. Raises `MekoError` after
-        `CHECK_PATH_BUDGET_S`, without retrying."""
+        `config.CHECK_STORE_BUDGET_S`, without retrying."""
         # `search` is the check path's lookup, unless the caller says otherwise
         purpose = self.client.current_purpose or "check"
-        with self.client.purpose(purpose), self.client.bounded(CHECK_PATH_BUDGET_S):
+        with self.client.purpose(purpose), self.client.bounded(config.CHECK_STORE_BUDGET_S):
             return self._search(query, datapack, agent_id)
 
     def _packs(self, datapack: str | None) -> list[str]:
@@ -175,10 +172,10 @@ class LiveMemory(LiveTables):
     ) -> list[SearchHit]:
         """One metered knowledge search per datapack. Same deadline rule as `search`."""
         hits: dict[str, SearchHit] = {}
-        with self.client.bounded(CHECK_PATH_BUDGET_S):
+        with self.client.bounded(config.CHECK_STORE_BUDGET_S):
             for pack in self._packs(datapack):
                 for row in self.client.search_knowledge(
-                    pack, self._anchor(pack), query, agent_id, SEARCH_LIMIT
+                    pack, self._anchor(pack), query, agent_id, config.MEKO_SEARCH_LIMIT
                 ):
                     text = row.get("chunk_text", "")
                     source = (row.get("metadata_filters") or {}).get("source")
@@ -197,7 +194,7 @@ class LiveMemory(LiveTables):
         meta: list[SearchMeta] = []
         for pack in self._packs(datapack):
             reply = self.client.context_search(
-                pack, self._anchor(pack), query, agent_id, SEARCH_LIMIT
+                pack, self._anchor(pack), query, agent_id, config.MEKO_SEARCH_LIMIT
             )
             results = reply["results"]
             # VERIFY IN MEKO: U-02, `match_quality` values, `agent_hint`, `token_savings`
