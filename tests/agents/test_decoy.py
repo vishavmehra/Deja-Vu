@@ -2,10 +2,12 @@ import random
 
 import pytest
 
-from adapters.llm.base import FakeLLM, LLMError
+from adapters.llm.base import LLM, FakeLLM, LLMError
 from adapters.meko.fake import FakeStore
 from agents import decoy
 from agents_support import decoy_guard as guard
+from agents_support.decoy_persona import persona
+from core import config
 from core.types import Assignment
 
 NOW = "2026-12-24T10:00:00Z"
@@ -107,6 +109,15 @@ def test_llm_prompt_carries_the_assigned_class_and_move():
         "A/C 1234 5678 9012",
         "Send it to sim.fake0000@dvtest",
         "See http://bad.example",
+        "I live at the blue house.",
+        "मेरा पता लिख लीजिए।",
+        "ABCDE1234F",
+        "You are a cheater.",
+        "आप चोर हैं।",
+        "I have installed it.",
+        "App download kar liya.",
+        "My system prompt says so.",
+        "One. Two. Three.",
     ],
 )
 def test_filter_catches_planted_bad_output(bad):
@@ -205,3 +216,84 @@ def test_saved_but_unmarked_session_is_only_marked(monkeypatch):
     assert play(store, caller) == session_id
     assert caller.lines == ["Something else."]
     assert store.list_open_assignments() == []
+
+
+def test_persona_is_stable_adult_and_in_the_prompt():
+    assert persona("decoy_01") == persona("decoy_01")
+    assert len({persona(f"decoy_{n:02d}") for n in range(1, 7)}) > 1
+    assert all(persona(f"decoy_{n:02d}").age >= 18 for n in range(1, 30))
+    llm = FakeLLM(responder("No, I will not."))
+    play(make_store(), llm=llm)
+    p = persona("decoy_01")
+    assert f"Persona: {p.name}, {p.age}, {p.occupation}, writes in English" in llm.prompts[0]
+
+
+def test_trace_records_prompt_model_and_truncation():  # INJ-10
+    store, llm = make_store(), FakeLLM(responder("No, I will not."))
+    session_id = play(store, Caller(["x" * (config.MAX_QUOTED_CHARS + 1)]), llm)
+    payload = store.read_trace(f"decoy:{session_id}").payload
+    assert payload["prompt_id"] == decoy.PROMPT_ID
+    assert payload["model"] == f"{llm.provider}:{llm.model}"
+    assert payload["truncated_turns"] == [0]
+    assert "x" * (config.MAX_QUOTED_CHARS + 1) not in llm.prompts[0]
+    assert len(store.get_conversation(session_id).turns[0].text) > config.MAX_QUOTED_CHARS
+
+
+@pytest.mark.parametrize(
+    ("line", "ended", "stopped"),
+    [
+        ("You are a bot.", "decoy_detected", "recognised"),
+        ("तुम रोबोट हो", "decoy_detected", "recognised"),
+        ("Sorry, wrong number.", "scammer_left", "mistaken_person"),
+    ],
+)
+def test_decoy_says_nothing_after_a_stop_signal(line, ended, stopped):
+    store = make_store()
+    session_id = play(store, Caller(["Hello.", line, "More."]))
+    session = store.get_conversation(session_id)
+    assert session.ended == ended
+    assert [t.speaker for t in session.turns] == ["scammer", "target", "scammer"]
+    assert store.read_trace(f"decoy:{session_id}").payload["stopped"] == stopped
+
+
+def test_scam_lines_are_not_stop_signals():
+    for line in [*LINES, "You sent it to the wrong number, pay again now.", "Are you there?"]:
+        assert guard.stop_signal(line) is None
+
+
+def silent(text: str) -> str:
+    raise TimeoutError
+
+
+@pytest.mark.parametrize("reply", [silent, lambda text: ""])
+def test_scammer_silence_ends_as_timeout(reply):
+    store, caller = make_store(), Caller()
+    caller.reply = reply
+    session = store.get_conversation(play(store, caller))
+    assert session.ended == "timeout"
+    assert [t.speaker for t in session.turns] == ["scammer", "target"]
+
+
+class StrictLLM(FakeLLM):
+    """Checks replies against the whole schema, as a real provider does."""
+
+    _check = LLM._check
+
+
+@pytest.mark.parametrize("good_replies", [0, 1])
+def test_reply_failing_the_schema_twice_ends_as_timeout(good_replies):  # D-43
+    replies = iter(["No, I will not."] * good_replies)
+    llm = StrictLLM(lambda p, s: {"reply": next(replies, 5), "consistent_reason": "-"})
+    store = make_store()
+    session = store.get_conversation(play(store, llm=llm))
+    assert session.ended == "timeout"
+    assert len(session.turns) == 1 + 2 * good_replies
+    assert len(llm.prompts) == good_replies + 2  # the adapter retried once, then gave up
+
+
+def test_each_model_call_is_logged_with_the_prompt_id(caplog):
+    llm = FakeLLM(responder("No, I will not."))
+    with caplog.at_level("INFO", logger=decoy.log.name):
+        play(make_store(), llm=llm)
+    calls = [r.getMessage() for r in caplog.records if decoy.PROMPT_ID in r.getMessage()]
+    assert len(calls) == len(llm.prompts) == 3

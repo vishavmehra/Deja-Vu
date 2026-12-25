@@ -147,3 +147,61 @@ def test_factory_has_no_silent_fallback(monkeypatch):
     monkeypatch.delenv("GOOGLE_MODEL")
     with pytest.raises(LLMError, match="GOOGLE_MODEL"):
         get_llm()
+
+
+STRICT = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["moves"],
+    "properties": {
+        "moves": {
+            "type": "array",
+            "uniqueItems": True,
+            "maxItems": 2,
+            "items": {"enum": ["mv_threat", "mv_payment"]},
+        }
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"moves": "mv_threat"}',
+        '{"moves": ["mv_other"]}',
+        '{"moves": ["mv_threat", "mv_threat"]}',
+        '{"moves": ["mv_threat", "mv_payment", "mv_threat"]}',
+        '{"moves": [], "note": "extra"}',
+    ],
+)
+def test_reply_off_schema_is_retried_once_then_refused(bad):
+    good = '{"moves": ["mv_threat"]}'
+    llm, seen, _ = make("nebius", [answer("nebius", bad), answer("nebius", good)])
+    assert llm.complete("p", STRICT) == {"moves": ["mv_threat"]}
+    llm, seen, _ = make("nebius", [answer("nebius", bad), answer("nebius", bad)])
+    with pytest.raises(LLMError, match="schema"):
+        llm.complete("p", STRICT)
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("entry", ['{"reply": "old"}', '{"schema_version": 2, "reply": {}}', "{"])
+def test_unknown_or_damaged_cache_entry_is_ignored(tmp_path, entry):
+    llm, seen, _ = make("nebius", [answer("nebius", '{"reply": "ok"}')], cache_dir=tmp_path)
+    llm._cache_path("p", SCHEMA).write_text(entry, encoding="utf-8")
+    assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+    assert json.loads(llm._cache_path("p", SCHEMA).read_text())["schema_version"] == 1
+    assert len(seen) == 1
+
+
+def test_missing_key_stops_at_start(monkeypatch):
+    monkeypatch.delenv("META_API_KEY")
+    with pytest.raises(LLMError, match="META_API_KEY"):
+        get_llm("meta")
+
+
+def test_env_cannot_pick_the_fake_outside_tests(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "fake")
+    assert get_llm().provider == "fake"
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    with pytest.raises(LLMError, match="LLM_PROVIDER"):
+        get_llm()

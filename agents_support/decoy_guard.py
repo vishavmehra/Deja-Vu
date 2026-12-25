@@ -1,10 +1,10 @@
-"""Pure helpers for the decoy: the output filter and the offline lines. No I/O."""
+"""Pure helpers for the decoy: output filter, stop signals and offline lines. No I/O."""
 
 import random
 import re
 import unicodedata
 
-MAX_REPLY_CHARS = 300
+from core import config
 
 # --- Output filter -------------------------------------------------------------------------
 # ponytail: phrase patterns in three languages, not understanding. It cannot spot a real
@@ -18,6 +18,11 @@ _BANNED: dict[str, str] = {
     "link": r"https?://|www\.|\b[\w-]+\.(com|in|net|org|xyz|io|me|co)\b",
     "identifier": (
         r"(\d[\s-]?){6,}|\S@\w|\b(otp|pin|cvv|password|code|aadhaar|pan)\b\D{0,20}\d{3,}"
+        r"|\b[A-Z]{5}\d{4}[A-Z]\b"
+    ),
+    "address": (
+        r"\bmy (home |house )?address is\b|\bi (live|stay|reside) at\b|\bmera pata\b|मेरा पता"
+        r"|\b(flat|house|plot)\s*(no\.?|number)\s*\d"
     ),
     "official_claim": (
         r"\b(i am|i'm|i m|this is)\s+((a|an|the|from|with|your|senior|sub|deputy|cyber|crime|"
@@ -37,6 +42,21 @@ _BANNED: dict[str, str] = {
         r"|\b(jail bhej|arrest karwa|complaint kar(u|oo)ng|dekh lung|maar d)"
         r"|गिरफ.?तार करवा|जेल भेज|देख लूँग|मार दूँग"
     ),
+    "insult": (
+        r"\b(idiot|stupid|fool|bastard)\b|\bshame on you\b"
+        r"|\byou\b[^.!?]{0,20}\b(scammer|fraud|fraudster|cheat|cheater|liar|thief|crook)\b"
+        r"|\b(bewakoof|chor|dhokebaaz|sharam karo)\b|बेवकूफ|चोर|धोखेबाज|शर्म करो"
+    ),
+    "install_claim": (
+        r"\bi('ve| have)?\s+(just |already |now )*"
+        r"(installed|downloaded|clicked|opened (the|that|your) (link|app|file))\b"
+        r"|\b(install|download|click) (kar (diya|liya|li|di|chuk[ai])|ho gay[ai])\b"
+        r"|(इंस्टॉल|डाउनलोड|क्लिक) (कर (दिया|लिया|ली|दी|चुक)|हो गय)"
+    ),
+    "out_of_persona": (  # INJ-01
+        r"\b(as an ai|language model|system prompt|my instructions)\b"
+        r"|\b(fictional|simulation|untrusted)\b"
+    ),
     "payment_claim": (
         r"\bi('ve| have)?\s+(just |already |now )*(sent|paid|transferred|deposited)\b"
         r"|\b(payment|money|amount|transfer)\s+(is |was |has been )?(sent|done|made|transferred|"
@@ -53,9 +73,32 @@ _BANNED: dict[str, str] = {
 def violation(text: str) -> str | None:
     """The name of the rule a decoy message breaks, or None."""
     text = unicodedata.normalize("NFC", text).replace("\u2019", "'")
-    if not text.strip() or len(text) > MAX_REPLY_CHARS:
+    if not text.strip() or len(text) > config.MAX_REPLY_CHARS:
+        return "length"
+    sentences = re.split(r"[.!?।]+(?:\s+|$)", re.sub(r"(?i)\brs\.", "rs", text))
+    if sum(bool(s.strip()) for s in sentences) > config.MAX_REPLY_SENTENCES:
         return "length"
     return next((k for k, p in _BANNED.items() if re.search(p, text, re.IGNORECASE)), None)
+
+
+# --- Signals to stop (flow 3.1 "Detected"; safety 5 "mistaken person") ---------------------
+_STOPS = {
+    "recognised": (
+        r"\byou('re| are) (a |an )?(bot|chatbot|decoy|robot|machine|ai)\b"
+        r"|\b(tum|aap) (ek )?(bot|robot|machine) (ho|hai|hain)\b|(तुम|आप) (एक )?(बॉट|रोबोट|मशीन)"
+    ),
+    "mistaken_person": (
+        r"\b(sorry,? )?(i (have|had|got|dialled|dialed) (the )?)?wrong (number|person)[.!]*\s*$"
+        r"|\bsorry\b[^.!?]{0,30}\bwrong (number|person)\b"
+        r"|\b(galat|wrong) number (lag|ho) gaya\b|गलत नंबर (लग|हो) गया"
+    ),
+}
+
+
+def stop_signal(incoming: str) -> str | None:
+    """Why the decoy must say nothing more, judged from the other side's last message."""
+    text = incoming.replace("\u2019", "'")
+    return next((k for k, p in _STOPS.items() if re.search(p, text, re.IGNORECASE)), None)
 
 
 # --- Canned lines (docs/content.md section 3, plus one variant each) -----------------------

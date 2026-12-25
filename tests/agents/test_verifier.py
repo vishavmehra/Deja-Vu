@@ -33,11 +33,21 @@ def test_single_decoy_repeating_never_promotes() -> None:
     assert shared_count(store) == 0
 
 
+def test_a_lone_sighting_gets_no_trace() -> None:
+    store = FakeStore()
+    add(store, "o1", "decoy_01", "sc_a")
+    verifier.run(store, now=NOW)
+    assert store.list_traces(prefix="verifier:") == []
+
+
 def test_same_scammer_through_two_decoys_does_not_promote() -> None:
     store = FakeStore()
     add(store, "o1", "decoy_01", "sc_a")
     add(store, "o2", "decoy_02", "sc_a")
     assert verifier.run(store, now=NOW) == {"promoted": [], "quarantined": []}
+    trace = store.read_trace("verifier:hold:o1")  # left private, with a reason
+    assert trace is not None and trace.payload["session_ids"] == ["s_o1", "s_o2"]
+    assert "against 1 scammer" in trace.payload["reason"]
 
 
 def test_corroborated_pair_promotes_once_and_is_idempotent() -> None:
@@ -51,6 +61,10 @@ def test_corroborated_pair_promotes_once_and_is_idempotent() -> None:
     assert trace is not None and trace.agent_id == "verifier"
     assert trace.payload["obs_ids"] == ["o1", "o2"]
     assert trace.payload["decoy_ids"] == ["decoy_01", "decoy_02"]
+    assert trace.payload["session_ids"] == ["s_o1", "s_o2"]
+    assert trace.payload["reason"].startswith(
+        "Seen in 2 session(s) by 2 decoy(s) against 2 scammer identity(ies)"
+    )
 
 
 def test_flood_from_one_identity_is_quarantined_past_the_cap() -> None:
@@ -68,6 +82,30 @@ def test_flood_from_one_identity_is_quarantined_past_the_cap() -> None:
     add(store, "tomorrow", "decoy_60", "sc_bad")
     next_day = verifier.run(store, now="2026-12-25T00:00:00+00:00")
     assert next_day["promoted"] == ["tomorrow:shared"]
+
+
+def test_identity_over_the_cap_cannot_witness_and_quarantine_is_final() -> None:
+    store = FakeStore()
+    add(store, "honest", "decoy_00", "sc_honest")
+    for i in range(MAX_INFLUENCE):
+        add(store, f"bad{i:02}", f"decoy_{i + 1:02}", "sc_bad")
+    verifier.run(store, now=NOW)  # sc_bad has now used up the day
+    for name, decoy, scammer in (("x", "decoy_50", "sc_bad"), ("y", "decoy_51", "sc_new")):
+        sid = f"s_{name}"
+        session = Session(
+            1, sid, "fam_x", decoy, "rc_refuse", 0.5, [], "timeout", "simulated", scammer, None
+        )
+        store.save_conversation(session, decoy)
+        payload = {**PAYLOAD, "from": "mv_reward"}  # a finding only these two report
+        store.add_private(
+            Observation(1, name, "fam_x", "transition", payload, decoy, sid, "private"), decoy
+        )
+    result = verifier.run(store, now=NOW)
+    assert result == {"promoted": [], "quarantined": ["x:quarantined"]}
+    assert verifier.run(store, now="2026-12-25T00:00:00+00:00")["promoted"] == []
+    assert [o.status for o in store.list_observations() if o.obs_id.startswith("x")] == [
+        "quarantined"
+    ]
 
 
 def add_chat(store: FakeStore, sid: str, decoy: str, scammer: str, transitions: int) -> None:

@@ -19,6 +19,7 @@ BACKOFF_SECONDS = 2.0  # first wait; doubles each time
 MAX_WAIT_SECONDS = 60.0  # cap, also applied to a server's Retry-After
 TIMEOUT_SECONDS = 60.0
 RETRY_STATUS = {429, 500, 502, 503, 504, 529}
+CACHE_VERSION = 1  # schema_version of a cache file; any other version is ignored
 
 
 class LLMError(Exception):
@@ -33,6 +34,7 @@ class LLM:
     """Shared cache, retry and validation. A provider supplies `_request` and `_parse`."""
 
     provider = ""
+    needs_key = True
 
     def __init__(
         self,
@@ -46,6 +48,9 @@ class LLM:
         self.model = model or os.environ.get(f"{name}_MODEL", "")
         if not self.model:
             raise LLMError(f"no model chosen: set {name}_MODEL")
+        # Stop at start, not mid-round (env.template.md 5.3). The value is read per call.
+        if self.needs_key and not os.environ.get(f"{name}_API_KEY"):
+            raise LLMError(f"{name}_API_KEY is not set")
         self.cache_dir = cache_dir
         self.input_tokens = 0  # live calls only; cache hits spend nothing
         self.output_tokens = 0
@@ -53,23 +58,33 @@ class LLM:
         self._sleep = sleep
 
     def complete(self, prompt: str, schema: dict) -> dict:
-        """Return the model's JSON object, checked for the schema's required keys."""
+        """Return the model's JSON object, checked against `schema`."""
         path = self._cache_path(prompt, schema)
         if path is not None:
             try:
-                return _validate(path.read_text(encoding="utf-8"), schema)
-            except (OSError, UnicodeError, _BadReply):
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                if entry["schema_version"] == CACHE_VERSION:
+                    return self._check(json.dumps(entry["reply"]), schema)
+            except (OSError, ValueError, KeyError, TypeError, _BadReply):
                 pass  # missing or damaged entry: call the provider
         try:
-            result = _validate(self._generate(prompt, schema), schema)
+            result = self._check(self._generate(prompt, schema), schema)
         except _BadReply:  # docs/prompts.md: reject and retry once
-            result = _validate(self._generate(prompt, schema), schema)
+            result = self._check(self._generate(prompt, schema), schema)
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            entry = {"schema_version": CACHE_VERSION, "reply": result}
+            tmp.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
             tmp.replace(path)
         return result
+
+    def _check(self, text: str, schema: dict) -> dict:
+        """The validator, not the model, enforces the schema (docs/prompts.md rule 10)."""
+        value = _validate(text, schema)
+        if not _matches(value, schema):
+            raise _BadReply("reply does not match the schema")
+        return value
 
     def _cache_path(self, prompt: str, schema: dict) -> Path | None:
         if self.cache_dir is None:
@@ -160,17 +175,24 @@ _EMPTY = {"number": 0, "integer": 0, "boolean": False, "array": [], "object": {}
 class FakeLLM(LLM):
     """Deterministic stand-in for tests: no network, no key, no cache.
 
+    Scripted replies are checked only for required keys, so a caller's own handling
+    of wrong values can be tested.
+
     Pass `responder(prompt, schema) -> dict` to script the replies. Without one,
     each required key gets a placeholder of the declared type; strings depend on
     the prompt, so different prompts give different replies.
     """
 
     provider = "fake"
+    needs_key = False
 
     def __init__(self, responder: Callable[[str, dict], dict] | None = None) -> None:
         super().__init__(model="fake", cache_dir=None)
         self.responder = responder
         self.prompts: list[str] = []
+
+    def _check(self, text: str, schema: dict) -> dict:
+        return _validate(text, schema)
 
     def _generate(self, prompt: str, schema: dict) -> str:
         self.prompts.append(prompt)
@@ -200,6 +222,41 @@ def _validate(text: str, schema: dict) -> dict:
     return value
 
 
+_TYPES = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "integer": int,
+    "number": (int, float),
+    "boolean": bool,
+    "null": type(None),
+}
+
+
+def _matches(value: object, schema: dict) -> bool:
+    """The part of JSON Schema that this project's prompts use."""
+    kind = schema.get("type")
+    if kind is not None:
+        if not isinstance(value, _TYPES[kind]) or (isinstance(value, bool) and kind != "boolean"):
+            return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        if any(key not in value for key in schema.get("required", [])):
+            return False
+        if schema.get("additionalProperties") is False and set(value) - set(props):
+            return False
+        return all(_matches(value[key], spec) for key, spec in props.items() if key in value)
+    if isinstance(value, list):
+        if len(value) > schema.get("maxItems", len(value)):
+            return False
+        if schema.get("uniqueItems") and any(v in value[:i] for i, v in enumerate(value)):
+            return False
+        return all(_matches(item, schema.get("items", {})) for item in value)
+    return True
+
+
 def get_llm(name: str | None = None, **kwargs: object) -> LLM:
     """Build the adapter for `name`, or for LLM_PROVIDER. No silent fallback."""
     from adapters.llm.google import GoogleLLM
@@ -207,7 +264,11 @@ def get_llm(name: str | None = None, **kwargs: object) -> LLM:
     from adapters.llm.nebius import NebiusLLM
 
     providers = {"meta": MetaLLM, "nebius": NebiusLLM, "google": GoogleLLM, "fake": FakeLLM}
-    name = name or os.environ.get("LLM_PROVIDER", "")
+    if not name:
+        name = os.environ.get("LLM_PROVIDER", "")
+        # env.template.md 2.5: the variable never picks the fake outside tests.
+        if name == "fake" and "PYTEST_CURRENT_TEST" not in os.environ:
+            providers.pop("fake")
     if name not in providers:
         raise LLMError(f"unknown LLM provider {name!r}: set LLM_PROVIDER to meta, nebius or google")
     return providers[name](**kwargs)

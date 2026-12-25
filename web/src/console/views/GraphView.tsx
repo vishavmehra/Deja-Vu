@@ -1,13 +1,42 @@
 import { useState } from "react";
 import { getFamilies, getGraph } from "../api";
 import { MOVES, type Edge, type FamilyGraph, type Move, type ResponseClass } from "../types";
-import { Table, useLoad, View } from "../ui";
+import { Chip, Table, useLoad, View } from "../ui";
 
 type Pair = { from: Move; to: Move; count: number; shared: number };
 
 const CLASSES: ResponseClass[] = ["rc_comply", "rc_question", "rc_refuse", "rc_stall", "rc_verify", "rc_family"];
 const C = 360;
 const R = 235;
+
+// The graph as it was before the last Refresh, per family, so growth can be marked "new".
+const loads = new Map<string, { now: FamilyGraph; before?: FamilyGraph }>();
+
+/** Move pairs that appeared, or reached shared memory, since the previous load of this family. */
+function newPairs(g: FamilyGraph): Set<string> {
+  let seen = loads.get(g.family_id);
+  if (seen?.now !== g) loads.set(g.family_id, (seen = { now: g, before: seen?.now }));
+  if (!seen.before) return new Set();
+  const before = new Map(pairs(seen.before.edges, "").map((p) => [`${p.from}>${p.to}`, p.shared > 0]));
+  return new Set(
+    pairs(g.edges, "")
+      .map((p) => ({ key: `${p.from}>${p.to}`, shared: p.shared > 0 }))
+      .filter((p) => before.get(p.key) === undefined || (p.shared && !before.get(p.key)))
+      .map((p) => p.key),
+  );
+}
+
+/** Decoy responses never yet followed by a next move, for each move already seen. */
+function unexplored(g: FamilyGraph, filter: ResponseClass | "") {
+  return g.moves
+    .map((move) => ({
+      move,
+      missing: (filter ? [filter] : CLASSES).filter(
+        (c) => !g.edges.some((e) => e.from_move === move && e.response_class === c),
+      ),
+    }))
+    .filter((u) => u.missing.length);
+}
 
 function position(move: Move, radius = R) {
   const a = (MOVES.indexOf(move) / MOVES.length) * 2 * Math.PI - Math.PI / 2;
@@ -51,11 +80,12 @@ function path({ from, to }: Pair) {
 
 export function GraphView({ id }: { id: string }) {
   const families = useLoad(getFamilies, "families");
-  const family = id || families.data?.[0]?.family_id || "";
+  const first = families.data?.find((f) => f.scam_class !== "genuine") ?? families.data?.[0];
+  const family = id || first?.family_id || "";
   if (!family) {
     return (
       <View title="Script graph" intro="Moves and transitions for a family." load={families}>
-        {() => <p className="muted">No families yet.</p>}
+        {() => <p className="muted">Not yet measured: no families recorded.</p>}
       </View>
     );
   }
@@ -82,41 +112,68 @@ function Graph({ family, options }: { family: string; options: { family_id: stri
     </>
   );
   return (
-    <View title="Script graph" intro="Which move followed which. Thicker lines were seen more often." load={load} controls={controls}>
-      {(g: FamilyGraph) => <Drawing g={g} list={pairs(g.edges, filter)} />}
+    <View title="Script graph" intro="Which move followed which. Thicker lines were seen more often." load={load} controls={controls}
+      simulated>
+      {(g: FamilyGraph) => <Drawing g={g} filter={filter} />}
     </View>
   );
 }
 
-function Drawing({ g, list }: { g: FamilyGraph; list: Pair[] }) {
+function Drawing({ g, filter }: { g: FamilyGraph; filter: ResponseClass | "" }) {
+  const list = pairs(g.edges, filter);
+  const fresh = newPairs(g);
+  const gaps = unexplored(g, filter);
   const max = Math.max(1, ...list.map((p) => p.count));
   // With a response filter on, only the moves that still have a line are lit.
-  const active = new Set(list.length < g.edges.length ? list.flatMap((p) => [p.from, p.to]) : g.moves);
+  const active = new Set(filter ? list.flatMap((p) => [p.from, p.to]) : g.moves);
   return (
     <>
       <p className="legend">
-        <span><i className="line shared" /> in shared memory</span>
-        <span><i className="line unshared" /> private only, not shared</span>
+        <span><i className="line shared" /> filled: in shared memory</span>
+        <span><i className="line private" /> outlined: private only</span>
+        <span><i className="line gap" /> dashed: not yet explored</span>
+        <span><i className="line new" /> accent and "new": added since the last Refresh</span>
         <span>{g.graph_version ? `Graph version ${g.graph_version}` : "No graph version published"}</span>
       </p>
-      {!list.length && <p className="muted">No transitions for this response yet.</p>}
+      {!list.length && <p className="muted">Not yet measured: no transitions recorded here.</p>}
       <svg className="graph" viewBox={`-60 60 ${2 * C + 120} ${2 * C - 120}`} role="img"
-        aria-label={`Script graph with ${list.length} transitions. The same data is in the table below.`}>
+        aria-label={`Script graph with ${list.length} transitions. The same data is in the tables below.`}>
         <defs>
-          {["shared", "unshared"].map((k) => (
+          {["shared", "private", "new"].map((k) => (
             <marker key={k} id={`arrow-${k}`} viewBox="0 0 8 8" refX="6" refY="4" markerWidth="11" markerHeight="11"
               markerUnits="userSpaceOnUse" orient="auto">
               <path d="M0 0 L8 4 L0 8 Z" className={`head ${k}`} />
             </marker>
           ))}
         </defs>
-        {list.map((p) => {
-          const kind = p.shared > 0 ? "shared" : "unshared";
+        {gaps.map(({ move, missing }) => {
+          const a = position(move, R - 13);
+          const b = position(move, R - 42);
           return (
-            <path key={`${p.from}>${p.to}`} d={path(p)} className={`edge ${kind}`} markerEnd={`url(#arrow-${kind})`}
-              strokeWidth={1.5 + (p.count / max) * 5}>
+            <g key={move} className="stub">
+              <title>{`${move}: not yet explored after ${missing.join(", ")}`}</title>
+              <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} />
+              <circle cx={b.x} cy={b.y} r="3" />
+            </g>
+          );
+        })}
+        {list.map((p) => {
+          const key = `${p.from}>${p.to}`;
+          const kind = fresh.has(key) ? "new" : p.shared > 0 ? "shared" : "private";
+          const width = 1.5 + (p.count / max) * 5;
+          const outline = p.shared === 0;
+          const mid = position(p.from);
+          const end = position(p.to);
+          return (
+            <g key={key}>
               <title>{`${p.from} → ${p.to}: seen ${p.count}, shared ${p.shared}`}</title>
-            </path>
+              <path d={path(p)} className={`edge ${kind}`} markerEnd={`url(#arrow-${kind})`}
+                strokeWidth={outline ? width + 3 : width} />
+              {outline && <path d={path(p)} className="edge core" strokeWidth={width} />}
+              {kind === "new" && (
+                <text className="new-label" x={(mid.x + end.x) / 2} y={(mid.y + end.y) / 2} textAnchor="middle">new</text>
+              )}
+            </g>
           );
         })}
         {MOVES.map((m) => {
@@ -134,12 +191,24 @@ function Drawing({ g, list }: { g: FamilyGraph; list: Pair[] }) {
       <Table
         caption="Transitions"
         head={["From", "To", "Seen", "In shared memory"]}
-        empty="No transitions."
+        empty="Not yet measured: no transitions."
         rows={[...list].sort((a, b) => b.count - a.count).map((p) => ({
           key: `${p.from}>${p.to}`,
-          cells: [p.from, p.to, p.count, p.shared > 0 ? p.shared : <span className="tag private">none</span>],
+          cells: [
+            p.from,
+            <>{p.to} {fresh.has(`${p.from}>${p.to}`) && <Chip kind="new" />}</>,
+            p.count,
+            p.shared > 0 ? <Chip kind="shared" label={`shared · ${p.shared}`} /> : <Chip kind="private" label="private only" />,
+          ],
         }))}
       />
+      <Table
+        caption="Not yet explored"
+        head={["After move", "Decoy response never followed by a next move"]}
+        empty="Every listed response has been explored for the moves seen."
+        rows={gaps.map((u) => ({ key: u.move, cells: [u.move, `not explored: ${u.missing.join(", ")}`] }))}
+      />
+      <p className="muted">Moves with a dashed circle have not been seen in this family.</p>
     </>
   );
 }

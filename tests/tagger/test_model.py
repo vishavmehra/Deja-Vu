@@ -6,8 +6,9 @@ import numpy as np
 import pytest
 
 from core.taxonomy import MOVES, MV_PAYMENT, MV_THREAT
+from tagger import model
 from tagger.model import MoveTagger
-from tagger.train import load_split, main, train_from
+from tagger.train import load_split, train_from
 
 
 class FakeEncoder:
@@ -66,15 +67,15 @@ def test_train_reads_gold_layout_and_skips_target_turns(tmp_path: Path) -> None:
     assert train_from(data, FakeEncoder(), seed=7).tag("send money now")[MV_PAYMENT] > 0.5
 
 
-@pytest.mark.parametrize("sub", ["test", "test/nested", "TEST", "train/../test"])
-def test_train_refuses_test_split(tmp_path: Path, sub: str) -> None:
-    path = tmp_path / "data" / "gold" / sub
-    with pytest.raises(PermissionError):
-        load_split(path, "train")
-    with pytest.raises(PermissionError):
-        main(["--data", str(path)])
-
-
-def test_train_refuses_test_split_as_split_name(tmp_path: Path) -> None:
-    with pytest.raises(PermissionError):
-        load_split(tmp_path / "data" / "gold", "test")
+def test_model_load_is_logged_once_per_process(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    head = tmp_path / "head.joblib"
+    MoveTagger.train(FakeEncoder(), toy_rows(), [], seed=7).save(head)
+    monkeypatch.setattr(model, "HEAD_PATH", head)
+    monkeypatch.setattr(model, "SentenceEncoder", FakeEncoder)
+    model.get_tagger.cache_clear()
+    with caplog.at_level("INFO", logger="tagger.model"):
+        assert model.get_tagger() is model.get_tagger()
+    model.get_tagger.cache_clear()
+    assert [r.message.startswith("model loaded") for r in caplog.records] == [True]

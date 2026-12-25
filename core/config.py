@@ -25,6 +25,8 @@ CHECK_MAX_LINES = 20
 # Most sentences the checker tags on top of the whole lines (tagger/split.py); later sentences
 # are seen only inside their whole line. The learning plane keeps the larger default.
 CHECK_MAX_SENTENCES = 32
+DV_CHECK_PER_MINUTE = 10  # global cap on checks per minute, per process (env override in api/)
+DV_CHECK_PER_DAY = 40  # global cap on checks per day; resets on restart (env override in api/)
 
 # --- Corroboration, influence and entities (section 4) ---
 CORROBORATION_MIN = 2  # independent decoys needed to promote
@@ -33,6 +35,7 @@ PROV_MIN_DECOYS = 2  # provisional tier: decoys that saw the entity
 PROV_MIN_NUMBERS = 2  # provisional tier: distinct scammer numbers
 PROV_WINDOW_HOURS = 6  # provisional tier: time window
 CONFIRM_MIN = 3  # confirmed tier: independent sightings (or a collect request to a decoy)
+ENTITY_WINDOW_CHARS = 40  # characters each side of a number that count as near account words
 
 # --- Exploration and experiments (section 5) ---
 THOMPSON_ALPHA0 = 1.0  # Beta prior "successes" per arm
@@ -52,3 +55,14 @@ CHECK_BUDGET_S = 5  # end-to-end check, p95, text
 TAG_BUDGET_MS = 50  # tagger, per turn, CPU
 ALIGN_BUDGET_MS = 100  # alignment of 30 turns against 10 models
 RAW_RETENTION_HOURS = 24  # how long raw forwards are kept (P1)
+
+# --- Learning plane limits (decoy, simulator, runner) ---
+# "no number in docs": the value was chosen in code; docs name the limit or nothing at all.
+DECOY_MAX_TURNS = 30  # decoy turns when the caller gives no limit (no number in docs)
+MAX_QUOTED_CHARS = 2000  # per counterpart message in the prompt (prompts.md INJ-10; no number)
+HISTORY_TURNS = 8  # earlier turns per side put in the decoy prompt (no number in docs)
+DECOY_REPLY_ATTEMPTS = 2  # draft and one retry, then a canned line (prompts.md rule 2)
+MAX_REPLY_CHARS = 300  # decoy reply length (prompts.md decoy validator "length limit"; no number)
+MAX_REPLY_SENTENCES = 2  # decoy reply (prompts.md decoy prompt: at most 2 sentences)
+SIM_MAX_TURNS = 20  # simulator: scammer messages per conversation (no number in docs)
+MAX_STORE_CALLS = 5000  # runner stops and asks after this many Meko calls (performance.md 4.6)

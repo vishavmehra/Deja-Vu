@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, get_args
 
 from adapters.meko._fake_tables import FakeTables, checked
-from adapters.meko.records import Marker, SearchHit, TraceRecord
+from adapters.meko.records import LearningGap, Marker, SearchHit, SearchMeta, TraceRecord
 from adapters.meko.store import Store
 from core.types import Move, Observation, Session, check_schema_version
 
@@ -165,10 +165,28 @@ class FakeStore(FakeTables, Store):
             if o.status == "shared"
             or (o.status == "private" and self._writers[o.obs_id] == agent_id)
         ]
-        docs += [
+        hits = self._ranked(wanted, docs + self._documents())
+        # Meko's documented bands: high 0.75 or more, mid 0.50 up to 0.75, otherwise low
+        best = hits[0].score if hits else 0.0
+        quality = "high" if best >= 0.75 else "mid" if best >= 0.5 else "low"
+        self.last_search = (SearchMeta(datapack or "all", quality),)
+        return hits
+
+    def search_knowledge(
+        self, query: str, datapack: str | None = None, agent_id: str | None = None
+    ) -> list[SearchHit]:
+        return self._ranked(_words(query), self._documents())
+
+    def learning_gaps(self, datapack: str | None = None) -> list[LearningGap]:
+        return []  # only Meko measures this; callers fall back to the edge table
+
+    def _documents(self) -> list[tuple]:
+        return [
             (doc_id, "knowledge", f"{name} {data.decode('utf-8', 'replace')}", None)
             for doc_id, (name, data) in self._knowledge.items()
         ]
+
+    def _ranked(self, wanted: set[str], docs: list[tuple]) -> list[SearchHit]:
         hits = [
             SearchHit(ref_id, kind, text, len(wanted & _words(text)) / len(wanted), family)
             for ref_id, kind, text, family in docs

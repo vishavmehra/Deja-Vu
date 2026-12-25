@@ -6,12 +6,15 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from bench.metrics import MEAN_SEED, TOKENISER, Row
+from bench.readme_tables import readme_tables
 
 SIMULATED_LABEL = "simulated, self-authored scripts"
 TRUTH_NOTE = "truth is tagger-labelled, simulated, self-authored scripts"
 _TRUTH_METRICS = ("true_unseen_share", "missing_mass_error", "missing_mass")
 _COLOURS = ("#1b6ca8", "#c2410c", "#15803d", "#7e22ce")
 _W, _H, _PAD = 640, 360, 50
+_RATES = ("next_top1", "next_top3", "detection_rate", "false_alarm_rate")
+SMALL_N = 100  # below this a share is written as a count (evaluation.md 7.4)
 
 
 def one_source(rows: Sequence[Row]) -> str:
@@ -26,6 +29,37 @@ def label(source: str) -> str:
     return SIMULATED_LABEL if source == "simulated" else "real gold test split"
 
 
+def _value(row: Row) -> str:
+    """ "7 of 12" for a share over few cases; three decimals otherwise."""
+    count = row.value * row.n
+    rate = row.metric.partition("@")[0] in _RATES and "-minus-" not in row.condition
+    if rate and 0 < row.n < SMALL_N and abs(count - round(count)) < 1e-6:
+        return f"{round(count)} of {row.n}"
+    return f"{row.value:.3f}"
+
+
+def _notes(rows: Sequence[Row], source: str) -> list[str]:
+    """What the reader has to be told beside the figures (evaluation.md 7, 9, 11, 12)."""
+    notes = []
+    metrics = {r.metric for r in rows}
+    if source == "simulated":
+        notes.append("Simulators are more consistent than people: treat as an upper bound.")
+        if len({r.seed for r in rows}) == 1:
+            notes.append("One seed: a demonstration, not evidence.")
+        if any(r.condition.startswith("shared_off") for r in rows):
+            notes.append("Shared ON has more data per model because it shares.")
+    else:
+        notes.append("The real set is small: too small for firm conclusions; read n.")
+        top1 = {r.condition.split(";")[0]: r.value for r in rows if r.metric == "next_top1"}
+        if top1.get("baseline_raw_llm", 0) > top1.get("move_model", 1):
+            notes.append("The raw-transcript LLM predicted the next move better than our model.")
+    if failed := sum(r.value for r in rows if r.metric == "failed_lookups"):
+        notes.append(f"{failed:.0f} raw-transcript LLM calls failed and count as misses.")
+    if "detection_rate" in metrics and "false_alarm_rate" not in metrics:
+        notes.append("False alarms were not measured, so the detection figure means little alone.")
+    return notes
+
+
 def table(rows: Sequence[Row]) -> str:
     source = one_source(rows)
     lines = [
@@ -35,13 +69,14 @@ def table(rows: Sequence[Row]) -> str:
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     lines += [
-        f"| {r.run_id} | {r.seed} | {r.condition} | {r.metric} | {r.value:.3f} | {r.n} "
+        f"| {r.run_id} | {r.seed} | {r.condition} | {r.metric} | {_value(r)} | {r.n} "
         f"| [{r.ci_low:.3f}, {r.ci_high:.3f}] | {r.source} |"
         for r in rows
     ]
     lines += ["", f"Retrieved tokens counted with the {TOKENISER} tokeniser."]
     if source == "simulated" and any(r.metric.startswith(_TRUTH_METRICS) for r in rows):
         lines.append(f"Note on coverage figures: {TRUTH_NOTE}.")
+    lines += _notes(rows, source)
     return "\n".join(lines) + "\n"
 
 
@@ -55,7 +90,7 @@ def curve_svg(rows: Sequence[Row], metric: str) -> str:
     seeds = {r.seed for r in rows}
     for r in rows:
         name, _, tag = r.metric.partition("@r")
-        if name == metric and tag:
+        if name == metric and tag and ";family=" not in r.condition:
             key = f"{r.condition} seed {r.seed}" if len(seeds) > 1 else r.condition
             series.setdefault(key, []).append((int(tag), r.value, r.ci_low, r.ci_high))
     every = [p for points in series.values() for p in points]
@@ -103,6 +138,9 @@ def write(rows: Sequence[Row], out_dir: Path) -> list[Path]:
         mine = [r for r in rows if r.source == source]
         path = out_dir / f"tables_{source}.md"
         path.write_text(table(mine), encoding="utf-8")
+        written.append(path)
+        path = out_dir / f"readme_tables_{source}.md"
+        path.write_text(readme_tables(mine, source), encoding="utf-8")
         written.append(path)
         for suffix, averaged in (("", False), ("_mean", True)):
             part = [r for r in mine if (r.seed == MEAN_SEED) is averaged]

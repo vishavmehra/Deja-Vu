@@ -9,6 +9,7 @@ import hashlib
 import re
 from collections.abc import Iterator, Sequence
 
+from core import config
 from core.types import SCHEMA_VERSION, Entity, EntityHit, Turn
 
 # UPI handles. Sources (checked 2026-12-24):
@@ -71,7 +72,6 @@ _REFERENCE_LABEL = re.compile(
     rf"\s*(?:id|code|{_NUMBER_WORDS})?{_LINK_WORDS}$"
 )
 _AMOUNT_SUFFIX = re.compile(r"\s*(?:(?:rupees|rupaye|rs|inr)(?![a-z])|/-|रुपये|रुपए)")
-_WINDOW = 40  # characters each side that count as "near" account vocabulary
 
 
 def _mask(text: str, start: int, end: int) -> str:
@@ -94,8 +94,8 @@ def _classify_number(text: str, start: int, end: int) -> tuple[str, str] | None:
     digits = re.sub(r"\D", "", raw)
     if not 9 <= len(digits) <= 18 or _DATE.match(raw):
         return None
-    before = text[max(0, start - _WINDOW) : start].lower()
-    after = text[end : end + _WINDOW].lower()
+    before = text[max(0, start - config.ENTITY_WINDOW_CHARS) : start].lower()
+    after = text[end : end + config.ENTITY_WINDOW_CHARS].lower()
     if _REFERENCE_LABEL.search(before) or _AMOUNT_SUFFIX.match(after):
         return None
     if _ACCOUNT_LABEL.search(before):

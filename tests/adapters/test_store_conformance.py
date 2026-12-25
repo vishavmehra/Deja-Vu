@@ -39,6 +39,14 @@ class KnowledgeServer(Server):
         url = f"https://upload.test/{datapack_id}/{content_hash}"
         return {"url": url, "fields": {}, "key": f"key-{content_hash}", "already_uploaded": False}
 
+    def knowledgebase_search(self, datapack_id, **args):
+        rows = [
+            {"id": f"chunk-{h}", "document_id": h, "chunk_text": text, "distance": 0.1}
+            for (pack, h), text in self.documents.items()
+            if pack == datapack_id
+        ]
+        return {"results": rows, "count": len(rows)}
+
     def context_search(self, datapack_id, **args):
         reply = super().context_search(datapack_id, **args)
         reply["results"]["knowledge_base"] += [
@@ -62,6 +70,7 @@ class Reloading:
     def __getattr__(self, name):
         def call(*args, **kwargs):
             result = getattr(self.store, name)(*args, **kwargs)
+            self.last_search = self.store.last_search  # a new store has searched nothing
             self.store.flush()
             self.store = live(self.backend)
             return result
@@ -206,11 +215,23 @@ def test_artifacts_and_knowledge(store):
         store.get_artifact("unknown")
     assert store.upload_knowledge(b"police never arrest by video", "advisory", "setup")
     assert [h.kind for h in store.search("video arrest")] == ["knowledge"]
+    assert store.last_search[0].match_quality
+    assert [h.kind for h in store.search_knowledge("video arrest")] == ["knowledge"]
+    # Meko's report is opaque and may be absent: only the shape is shared
+    assert all(isinstance(g.report, dict) and g.datapack for g in store.learning_gaps())
     big = b"x" * (5 * 1024 * 1024 + 1)
     with pytest.raises(ValueError):
         store.put_artifact(big, "big.txt", "librarian")
     with pytest.raises(ValueError):
         store.upload_knowledge(big, "big.txt", "setup")
+
+
+def test_refresh_and_purpose_keep_state(store):
+    store.create_assignment(assignment("a"), "strategist")
+    with store.purpose("console"):
+        store.refresh()
+        assert [x.assign_id for x in store.list_assignments()] == ["a"]
+    assert all(isinstance(v, dict) for v in store.purpose_counts().values())
 
 
 def test_traces(store):

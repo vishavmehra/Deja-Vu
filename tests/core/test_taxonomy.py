@@ -1,4 +1,7 @@
+from typing import get_args
+
 from core import config, taxonomy
+from core.types import Move, ResponseClass
 
 
 def test_moves_and_response_classes():
@@ -17,3 +20,10 @@ def test_families_have_a_class():
 
 def test_gates_are_ordered():
     assert config.GATE_NEAR < config.GATE_MATCH
+
+
+def test_ids_carry_prefixes_and_match_the_literal_types():
+    assert taxonomy.MOVES == get_args(Move)
+    assert taxonomy.RESPONSE_CLASSES == get_args(ResponseClass)
+    assert all(m.startswith("mv_") for m in taxonomy.MOVES)
+    assert all(r.startswith("rc_") for r in taxonomy.RESPONSE_CLASSES)

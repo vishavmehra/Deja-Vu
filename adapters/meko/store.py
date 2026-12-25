@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,10 @@ from adapters.meko.records import (
     EdgeRow,
     Family,
     GraphVersionRow,
+    LearningGap,
     Marker,
     SearchHit,
+    SearchMeta,
     Source,
     StartRow,
     TraceRecord,
@@ -30,6 +33,8 @@ from core.types import Assignment, Entity, Move, Observation, Session
 
 
 class Store(ABC):
+    last_search: tuple[SearchMeta, ...] = ()  # one per datapack of the latest `search`
+
     # --- conversations ---
     @abstractmethod
     def save_conversation(self, session: Session, agent_id: str) -> None: ...
@@ -81,7 +86,19 @@ class Store(ABC):
     def search(
         self, query: str, datapack: str | None = None, agent_id: str | None = None
     ) -> list[SearchHit]:
-        """Best first. Private memory is visible only to the `agent_id` that wrote it."""
+        """Best first. Private memory is visible only to the `agent_id` that wrote it.
+        Sets `last_search`."""
+
+    @abstractmethod
+    def search_knowledge(
+        self, query: str, datapack: str | None = None, agent_id: str | None = None
+    ) -> list[SearchHit]:
+        """Uploaded documents (advisories) only, best first."""
+
+    @abstractmethod
+    def learning_gaps(self, datapack: str | None = None) -> list[LearningGap]:
+        """Meko's own report of what the memory answers badly (U-02), per datapack. May be
+        empty: the caller then computes gaps from the edge table (technical-doc 7.3)."""
 
     # --- tables (technical-doc section 3.2) ---
     @abstractmethod
@@ -179,8 +196,21 @@ class Store(ABC):
         """Load state ahead of the first request."""
         return None
 
+    def refresh(self) -> None:
+        """Read what other processes have written since the last load. Call before each check
+        and each agent step (technical-doc 7.4, architecture 8.4)."""
+        return None
+
     def call_counts(self) -> dict[str, int]:
         """Remote calls made so far, by tool."""
+        return {}
+
+    def purpose(self, name: str) -> AbstractContextManager[None]:
+        """Count the calls made inside the block as "learn", "check", "console" or "test"."""
+        return nullcontext()
+
+    def purpose_counts(self) -> dict[str, dict[str, int]]:
+        """Remote calls made so far, by purpose then tool (docs/performance.md section 4.6)."""
         return {}
 
     def __enter__(self) -> Store:

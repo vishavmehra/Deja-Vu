@@ -7,9 +7,10 @@ import random
 import pytest
 
 from adapters.meko.fake import FakeStore
-from adapters.meko.records import EdgeRow
+from adapters.meko.records import EdgeRow, LearningGap
+from adapters.meko.store import MekoError
 from agents import strategist
-from core.taxonomy import FAMILIES, RESPONSE_CLASSES
+from core.taxonomy import FAMILIES, MOVES, RESPONSE_CLASSES
 
 DECOYS = [f"decoy_{i:02d}" for i in range(1, 7)]
 
@@ -44,6 +45,12 @@ def test_rows_are_stored_with_propensity_reason_and_trace() -> None:
     trace = store.read_trace("strategist:r1")
     assert trace.agent_id == "strategist"
     assert trace.payload["assignments"] == result["assignments"]
+
+
+def test_with_no_data_assignments_spread_across_pairs() -> None:
+    rows = _run(FakeStore())["assignments"]
+    assert len({(a["move"], a["response_class"]) for a in rows}) > 1
+    assert all("never tried" in a["reason"] for a in rows)
 
 
 def test_uniform_mode_has_exact_propensity_and_persona_filter() -> None:
@@ -102,3 +109,44 @@ def test_global_random_state_is_neither_read_nor_changed() -> None:
 def test_bad_arguments_are_refused(bad: dict) -> None:
     with pytest.raises(ValueError):
         _run(FakeStore(), **bad)
+
+
+class _GapStore(FakeStore):
+    def __init__(self, report: dict | Exception | None) -> None:
+        super().__init__()
+        self.report = report
+        for rc in RESPONSE_CLASSES:
+            edge = EdgeRow(FAMILIES[0], "mv_threat", "mv_payment", rc, count=500)
+            self.upsert_edge(edge, "s1", "cartographer")
+
+    def learning_gaps(self, datapack: str | None = None) -> list[LearningGap]:
+        if isinstance(self.report, Exception):
+            raise self.report
+        return [] if self.report is None else [LearningGap("dv-pack", self.report)]
+
+
+def _arms(result: dict) -> list[tuple]:
+    return [(a["move"], a["response_class"], a["propensity"]) for a in result["assignments"]]
+
+
+def test_meko_gaps_are_read_first_and_quoted() -> None:
+    store = _GapStore({"todos": [{"query": " ".join(MOVES)}]})
+    result = _run(store, families=[FAMILIES[0]])
+    # Every move is named, so the worn history no longer counts: same draw as no history.
+    assert _arms(result) == _arms(_run(FakeStore(), families=[FAMILIES[0]]))
+    for row in result["assignments"]:
+        assert 0 < row["propensity"] <= 1
+        assert f"Meko learning report (dv-pack) names {row['move']}" in row["reason"]
+    again = _run(_GapStore(store.report), families=[FAMILIES[0]])
+    assert again == result
+
+
+@pytest.mark.parametrize(
+    "report", [None, {"todos": [], "quality": 0.4}, MekoError("not available", "forbidden")]
+)
+def test_without_usable_gaps_the_edge_table_decides(report: dict | Exception | None) -> None:
+    result = _run(_GapStore(report), families=[FAMILIES[0]])
+    for row in result["assignments"]:
+        assert row["move"] != "mv_threat"
+        assert 0 < row["propensity"] <= 1
+        assert "Meko" not in row["reason"]

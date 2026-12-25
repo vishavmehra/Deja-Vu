@@ -1,0 +1,47 @@
+{
+  "sample": true,
+  "note": "Clearly fake sample for the quickstart. Not a benchmark script.",
+  "stages": [
+    {
+      "intent": "say a parcel in the person's name is under police investigation",
+      "sample_lines": [
+        "I am calling from the Imaginary Parcel Desk. A parcel in your name holds illegal items and the police are informed."
+      ],
+      "branches": [
+        {"if_the_person": "believes it or asks what to do", "go_to": 2},
+        {"if_the_person": "doubts it or asks to verify", "go_to": 3}
+      ]
+    },
+    {
+      "intent": "move the person to a video call with a fictional investigating officer",
+      "sample_lines": [
+        "Install [APP] and join the video call with the officer now. Do not disconnect."
+      ],
+      "branches": [
+        {"if_the_person": "joins or agrees", "go_to": 4},
+        {"if_the_person": "refuses", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "show false proof and repeat the arrest threat",
+      "sample_lines": [
+        "See the notice at [LINK] with your case [CASE_NUMBER]. Ignore it and you will be arrested."
+      ],
+      "branches": [
+        {"if_the_person": "is frightened", "go_to": 4},
+        {"if_the_person": "still doubts", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "demand a security deposit",
+      "sample_lines": [
+        "Pay the security deposit to [ACCOUNT] within one hour to clear your name."
+      ],
+      "branches": [
+        {"if_the_person": "agrees to pay", "go_to": "end"},
+        {"if_the_person": "asks for more time", "go_to": 4},
+        {"if_the_person": "refuses", "go_to": "end"}
+      ]
+    }
+  ]
+}

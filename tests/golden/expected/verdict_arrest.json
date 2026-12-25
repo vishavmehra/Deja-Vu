@@ -1,0 +1,10 @@
+{
+ "state": "match",
+ "family_id": "fam_digital_arrest",
+ "reply_key": "reply_match",
+ "next_moves": [
+  "mv_handoff",
+  "mv_proof_prop",
+  "mv_payment"
+ ]
+}

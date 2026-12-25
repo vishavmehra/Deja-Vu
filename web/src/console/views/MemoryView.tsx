@@ -2,7 +2,7 @@ import { useState } from "react";
 import { getFamilies, getMemory } from "../api";
 import { finding } from "../finding";
 import type { MemoryPage, Status } from "../types";
-import { Table, useLoad, View } from "../ui";
+import { Chip, Table, useLoad, View } from "../ui";
 
 export function MemoryView() {
   const [family, setFamily] = useState("");
@@ -44,7 +44,7 @@ export function MemoryView() {
   );
 
   return (
-    <View title="Memory" intro="What each decoy learned, and which notes were promoted to shared memory." load={load} controls={controls} footer={pager}>
+    <View title="Memory" intro="What each decoy learned, and which notes were promoted to shared memory." load={load} controls={controls} footer={pager} simulated>
       {(data: MemoryPage) => {
         // Decoys that recorded the same finding, among the rows on this page.
         const seen = new Map<string, Set<string>>();
@@ -57,11 +57,11 @@ export function MemoryView() {
             <Table
               caption="Observations"
               head={["Status", "What was learned", "Family", "Learned by", "Same finding on this page", "Session"]}
-              empty="No observations match these filters."
+              empty="Not yet measured: no observations match these filters."
               rows={data.items.map((o) => ({
                 key: o.obs_id,
                 cells: [
-                  <span className={`tag ${o.status}`}>{o.status === "shared" ? "shared · promoted" : o.status}</span>,
+                  <Chip kind={o.status} label={o.status === "shared" ? "shared · promoted" : o.status} />,
                   finding(o),
                   o.family_id,
                   o.decoy_id,

@@ -86,9 +86,10 @@ def _tag(store: Store, session: Session, tagger: Tagger) -> Session:
     """Tag the scammer turns, store the moves, and return the session as stored."""
     heard = [i for i, turn in enumerate(session.turns) if turn.speaker != "target"]
     moves: list[dict[Move, float]] = [{} for _ in session.turns]
-    tagged = tagger.tag_many([session.turns[i].text for i in heard]) if heard else []
-    for i, probs in zip(heard, tagged, strict=True):
-        moves[i] = probs
+    # One call per turn: the tagger's per-sentence budget (D-38) is per call, so a batched
+    # session would tag the sentences of its later long turns not at all.
+    for i in heard:
+        moves[i] = tagger.tag_many([session.turns[i].text])[0]
     store.set_turn_moves(session.session_id, moves, AGENT_ID)
     # Count from what the store holds: on a retry the first tagging wins, so counts and
     # notes always match the stored moves.

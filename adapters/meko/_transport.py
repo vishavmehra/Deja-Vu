@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import Counter
@@ -18,6 +19,7 @@ import httpx
 PROTOCOL_VERSION = "2025-06-18"
 ATTEMPTS = 3
 RETRY_STATUS = {429, 500, 502, 503, 504}
+PURPOSES = ("learn", "check", "console", "test")
 
 
 class MekoError(RuntimeError):
@@ -38,10 +40,34 @@ class Transport:
         self._ready = False
         self._next_id = 0
         self.calls: Counter[str] = Counter()  # by tool or REST route
-        self._local = threading.local()  # per thread: the deadline of `bounded`
+        self.purpose_calls: Counter[tuple[str, str]] = Counter()  # (purpose, tool or route)
+        # per thread: the deadline of `bounded`, the label of `purpose`
+        self._local = threading.local()
 
     def close(self) -> None:
         self._http.close()
+
+    @contextmanager
+    def purpose(self, name: str) -> Iterator[None]:
+        """Calls made by this thread inside the block are counted under `name`
+        (docs/performance.md section 4.6)."""
+        if name not in PURPOSES:
+            raise ValueError(f"unknown purpose {name!r}")
+        previous = self.current_purpose
+        self._local.purpose = name
+        try:
+            yield
+        finally:
+            self._local.purpose = previous
+
+    @property
+    def current_purpose(self) -> str | None:
+        return getattr(self._local, "purpose", None)
+
+    def _count(self, name: str) -> None:
+        default = "test" if "PYTEST_CURRENT_TEST" in os.environ else "learn"
+        self.calls[name] += 1
+        self.purpose_calls[self.current_purpose or default, name] += 1
 
     @contextmanager
     def bounded(self, seconds: float) -> Iterator[None]:
@@ -49,7 +75,8 @@ class Transport:
         retried; running out raises `MekoError`. Outside it: 60 s per request, with retries.
         httpx applies the limit per network phase, so a trickling reply can run over."""
         previous = getattr(self._local, "deadline", None)
-        self._local.deadline = time.monotonic() + seconds
+        deadline = time.monotonic() + seconds  # a nested block never extends the outer one
+        self._local.deadline = deadline if previous is None else min(previous, deadline)
         try:
             yield
         finally:

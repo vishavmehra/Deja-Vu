@@ -1,0 +1,47 @@
+{
+  "sample": true,
+  "note": "Clearly fake sample for the quickstart. Not a benchmark script.",
+  "stages": [
+    {
+      "intent": "invite the person to a trading group",
+      "sample_lines": [
+        "Hello, I run the Make-Believe Trading Circle. Join our free group at [LINK]."
+      ],
+      "branches": [
+        {"if_the_person": "is interested", "go_to": 2},
+        {"if_the_person": "is not interested", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "promise guaranteed returns and show other members' profits",
+      "sample_lines": [
+        "Our members get guaranteed returns every week. Many of them doubled their money already."
+      ],
+      "branches": [
+        {"if_the_person": "asks how to start", "go_to": 3},
+        {"if_the_person": "asks to invest right away", "go_to": 4},
+        {"if_the_person": "doubts the returns", "go_to": 2}
+      ]
+    },
+    {
+      "intent": "ask the person to install the trading app",
+      "sample_lines": [
+        "Install [APP] and open your trading account. I will guide you step by step."
+      ],
+      "branches": [
+        {"if_the_person": "installs it", "go_to": 4},
+        {"if_the_person": "refuses", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "ask for the first deposit with a limited time offer",
+      "sample_lines": [
+        "The offer closes tonight. Deposit [AMOUNT] to [ACCOUNT] to reserve your place."
+      ],
+      "branches": [
+        {"if_the_person": "agrees to deposit", "go_to": "end"},
+        {"if_the_person": "hesitates", "go_to": 2}
+      ]
+    }
+  ]
+}

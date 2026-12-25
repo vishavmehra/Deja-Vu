@@ -4,12 +4,12 @@ import { MOVES, type Bench, type BenchRow, type Edge, type Family, type FamilyGr
 const family = (family_id: string, label: string, scam_class: string, sessions: number): Family => ({
   family_id, label, scam_class, sessions,
   created_at: "2026-12-24T00:00:00Z", schema_version: 1,
-  missing_mass: 0.24, missing_mass_scope: "all_families",
+  missing_mass: 0.24, missing_mass_scope: "all_families", missing_mass_source: "simulated",
 });
 
 export const families: Family[] = [
   family("fam_digital_arrest", "Digital arrest (sample)", "impersonation", 42),
-  family("fam_investment", "Investment group (sample)", "investment", 17),
+  { ...family("fam_investment", "Investment group (sample)", "investment", 17), missing_mass: 0.41, missing_mass_scope: "family" },
 ];
 
 type SampleEdge = Pick<Edge, "from_move" | "to_move" | "response_class" | "count" | "shared_count">;
@@ -90,11 +90,16 @@ export function trace(id: string): Trace | undefined {
     graph_version: 12,
     reply_key: "reply_match",
     memories,
+    scam_scores: { fam_digital_arrest: -9.6, fam_investment: -17.2 },
+    genuine_scores: { neg_bank: -16.8 },
   };
   if (id === "sample-check-raw") return { ...verdict, gate_match: 1, gate_near: 0.5, lang: "en", money_moved: false };
   return {
     ...verdict,
+    moves_found: ["mv_accusation", "mv_authority", "mv_block_verify", "mv_isolate"],
+    learned_by: memories.map((o) => ({ decoy_id: o.decoy_id, session_id: o.session_id, source: "simulated" })),
     trace_id: id,
+    trace: { lines: 4, stage_ms: { tag: 40, candidates: 310, counts: 220, align: 6 } },
     agent_id: "checker",
     kind: "check",
     rule: { gate_match: 1, gate_near: 0.5 },
@@ -126,6 +131,7 @@ export const bench: Bench = {
     ...rounds("next_top1", "shared_off", [0.28, 0.31, 0.34, 0.35, 0.36], 0.05),
     ...rounds("missing_mass", "shared_on", [0.6, 0.44, 0.35, 0.28, 0.24], 0.04),
     ...rounds("missing_mass", "uniform", [0.62, 0.52, 0.46, 0.41, 0.37], 0.04),
+    ...rounds("missing_mass", "shared_on;family=fam_investment", [0.7, 0.55, 0.41], 0.08),
     row("simulated", "shared_on-minus-shared_off", "next_top1", 0.32, 250, 0.06),
   ],
   real: [

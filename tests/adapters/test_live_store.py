@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import threading
+import time
 from dataclasses import replace
 
 import httpx
@@ -24,6 +25,7 @@ class Server:
         self.conversations = {}  # (pack, session key) -> dict
         self.artifacts = {}
         self.promoted = []
+        self.writers = []  # agent_id of each memory_add
 
     def __call__(self, request):
         body = json.loads(request.content)
@@ -58,6 +60,7 @@ class Server:
         return {"messages": list(row["messages"].values())}
 
     def memory_add(self, text, datapack_id, **args):
+        self.writers.append(args.get("agent_id"))
         memory_id = f"m{len(self.memories)}"
         self.memories.append((datapack_id, memory_id, text))
         return {"results": [{"id": memory_id, "memory": text}]}
@@ -81,6 +84,12 @@ class Server:
             for i, t in rows if i in self.promoted
         ]  # fmt: skip
         return {"results": {"memory": private, "knowledge_base": shared}, "match_quality": "mid"}
+
+    def knowledgebase_search(self, datapack_id, **args):
+        return {"results": [], "count": 0}
+
+    def selflearning_status(self, datapack_id, **args):
+        return {"quality": "low", "datapack": datapack_id}
 
     def artifact_put(self, content_base64, **args):
         digest = hashlib.sha256(base64.b64decode(content_base64)).hexdigest()
@@ -149,8 +158,12 @@ def test_tables_batch_on_flush_and_reload(server):
             "bench",
         )  # fmt: skip
         assert server.memories == []  # nothing is sent before flush
-    # one memory per (pack, table): family, edge, start, assignment, graph, entity x2, bench
-    assert len(server.memories) == 8
+    # one memory per (pack, table, agent): family, edge, start, assignment x2 (strategist and
+    # decoy), graph, entity x2, bench
+    assert len(server.memories) == 9
+    assert set(server.writers) == {
+        "cartographer", "strategist", "decoy_01", "librarian", "tracer", "bench",
+    }  # fmt: skip
 
     fresh = make(server)
     assert fresh.list_families() == [family]
@@ -164,7 +177,7 @@ def test_tables_batch_on_flush_and_reload(server):
     assert len(fresh.list_benchmark_rows("simulated")) == 1
     fresh.upsert_edge(delta, "s1", "cartographer")  # already counted: nothing to flush
     fresh.flush()
-    assert len(server.memories) == 8
+    assert len(server.memories) == 9
     assert "context_search" not in fresh.call_counts()
     assert fresh.call_counts()["memory_get_all"] == 3
 
@@ -335,3 +348,121 @@ def test_first_save_wins_in_a_new_process(server):
     later = make(server)
     later.save_conversation(replace(session(), decoy_id="second"), "decoy_01")
     assert later.get_conversation("s1") == session()
+
+
+def test_refresh_sees_what_another_process_wrote(server):
+    reader, writer = make(server), make(server)
+    assert reader.list_assignments() == []
+    assert reader.list_conversations() == []
+    with writer:
+        writer.save_conversation(session(), "decoy_01")
+        writer.create_assignment(assignment("a"), "strategist")
+    assert reader.list_assignments() == []  # loaded once until asked
+    reader.create_assignment(assignment("mine"), "strategist")  # unsaved rows survive
+    reader.refresh()
+    assert [a.assign_id for a in reader.list_assignments()] == ["mine", "a"]
+    assert [s.session_id for s in reader.list_conversations()] == ["s1"]
+    reader.flush()
+
+
+def test_calls_are_counted_by_purpose(server):
+    store = make(server)
+    store.search("mv_payment")
+    with store.purpose("console"):
+        store.search("mv_payment")
+        store.list_families()
+    counts = store.purpose_counts()
+    assert counts["check"]["context_search"] == 1
+    assert counts["console"] == {"context_search": 1}
+    assert sum(sum(c.values()) for c in counts.values()) == sum(store.call_counts().values())
+    with pytest.raises(ValueError), store.purpose("other"):
+        pass
+
+
+def test_refused_promotion_writes_a_shared_memory(server):
+    store = make(server)
+    store.add_private(obs(), "decoy_01")
+    server.memory_promote = lambda **args: {"error": "datapack_access_denied"}
+    assert store.promote(["o1"], "verifier") == ["o1:shared"]
+    assert any('"status":"shared"' in text for _, _, text in server.memories)
+    store.add_private(obs("o2"), "decoy_02")
+    server.memory_promote = lambda **args: {"error": "free_tier_limit_reached"}
+    with pytest.raises(MekoError):
+        store.promote(["o2"], "verifier")
+    store.flush()
+
+
+def test_search_keeps_meko_quality_and_token_savings(server):
+    plain = server.context_search
+
+    def context_search(**args):
+        return {**plain(**args), "agent_hint": "hint", "token_savings": {"tokens_saved": 5}}
+
+    server.context_search = context_search
+    store = make(server)
+    store.search("mv_payment")
+    (meta,) = store.last_search
+    assert (meta.match_quality, meta.agent_hint) == ("mid", "hint")
+    assert meta.token_savings == {"tokens_saved": 5}
+
+
+def test_refresh_on_the_check_path_does_not_retry_and_keeps_the_old_state(server):
+    store = make(server)
+    with make(server) as writer:
+        writer.create_assignment(assignment("a"), "strategist")
+    store.warm()
+    seen = []
+
+    def down(**args):
+        seen.append(args)
+        raise httpx.ReadTimeout("slow")
+
+    plain, server.memory_get_all = server.memory_get_all, down
+    with store.purpose("check"), pytest.raises(MekoError) as raised:
+        store.refresh()
+    assert (raised.value.code, len(seen)) == ("timeout", 1)
+    assert [a.assign_id for a in store.list_assignments()] == ["a"]  # no reload on read
+    assert len(seen) == 1
+    with pytest.raises(MekoError):
+        store.refresh()  # any other purpose keeps the retries
+    assert len(seen) == 4
+    server.memory_get_all = plain
+    store.refresh()
+
+
+def test_the_check_deadline_covers_the_whole_refresh(server, monkeypatch):
+    monkeypatch.setattr("adapters.meko.live.CHECK_PATH_BUDGET_S", 0.2)
+    store = make(server)
+    plain, seen = server.memory_get_all, []
+
+    def slow(**args):
+        seen.append(args)
+        time.sleep(0.3)  # one reply uses up the budget of all datapacks
+        return plain(**args)
+
+    server.memory_get_all = slow
+    with store.purpose("check"), pytest.raises(MekoError, match="out of time"):
+        store.refresh()
+    assert len(seen) == 1
+    server.memory_get_all = plain
+
+
+def test_a_check_refresh_does_not_wait_for_a_busy_store(server, monkeypatch):
+    monkeypatch.setattr("adapters.meko.live.CHECK_PATH_BUDGET_S", 0.05)
+    store = make(server)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with store._lock:
+            held.set()
+            release.wait(timeout=5)
+
+    other = threading.Thread(target=hold)
+    other.start()
+    held.wait(timeout=5)
+    try:
+        with store.purpose("check"), pytest.raises(MekoError, match="out of time"):
+            store.refresh()
+    finally:
+        release.set()
+        other.join()

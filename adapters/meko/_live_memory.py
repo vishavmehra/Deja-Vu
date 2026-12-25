@@ -8,7 +8,8 @@ from dataclasses import replace
 
 from adapters.meko._fake_tables import checked
 from adapters.meko._live_tables import LiveTables, dumps, locked
-from adapters.meko.records import SearchHit
+from adapters.meko.client import MekoError
+from adapters.meko.records import SearchHit, SearchMeta
 from core import config
 from core.types import Observation, check_schema_version, from_dict, to_dict
 
@@ -20,6 +21,7 @@ SEARCH_LIMIT = 20
 # `search` is only used by the check path. All its calls share this deadline, one second under
 # the end-to-end budget to leave room for tagging, alignment and the reply.
 CHECK_PATH_BUDGET_S = config.CHECK_BUDGET_S - 1
+PROMOTE_REFUSED = {"datapack_access_denied", "read_only_access", "403"}
 
 
 class LiveMemory(LiveTables):
@@ -34,6 +36,7 @@ class LiveMemory(LiveTables):
         pack = self._pack(obs.family_id)
         memory_id = self._remember(pack, obs, agent_id)
         self._write(
+            agent_id,
             "observation",
             obs.family_id,
             "observation",
@@ -63,6 +66,7 @@ class LiveMemory(LiveTables):
     def _write_superseding(self, old: Observation, status: str, agent_id: str) -> str:
         new_id, new = self._supersede(old, status)
         self._write(
+            agent_id,
             "observation",
             old.family_id,
             "supersede",
@@ -82,9 +86,17 @@ class LiveMemory(LiveTables):
             by_pack.setdefault(self._pack(obs.family_id), []).append(obs)
         for pack, group in by_pack.items():
             ids = [self._memory_ids[o.obs_id] for o in group if o.obs_id in self._memory_ids]
-            missing = (
-                set(self.client.promote(pack, self._anchor(pack), agent_id, ids)) if ids else set()
-            )
+            try:
+                missing = (
+                    set(self.client.promote(pack, self._anchor(pack), agent_id, ids))
+                    if ids
+                    else set()
+                )
+            except MekoError as error:
+                # VERIFY IN MEKO: U-01, the codes of a refused promotion (role or datapack)
+                if error.code not in PROMOTE_REFUSED:
+                    raise  # network and quota errors are not a refusal
+                missing = set(ids)
             for obs in group:
                 memory_id = self._memory_ids.get(obs.obs_id)
                 if memory_id is None or memory_id in missing:
@@ -147,24 +159,56 @@ class LiveMemory(LiveTables):
         """One metered context search per datapack searched (default: the family packs).
         `datapack` is a name (ops, a family id) or a datapack id. Raises `MekoError` after
         `CHECK_PATH_BUDGET_S`, without retrying."""
-        with self.client.bounded(CHECK_PATH_BUDGET_S):
+        # `search` is the check path's lookup, unless the caller says otherwise
+        purpose = self.client.current_purpose or "check"
+        with self.client.purpose(purpose), self.client.bounded(CHECK_PATH_BUDGET_S):
             return self._search(query, datapack, agent_id)
+
+    def _packs(self, datapack: str | None) -> list[str]:
+        if datapack is None:
+            return self._family_packs()
+        known = datapack.startswith("fam_") or datapack in ("ops", "intel", "negatives")
+        return [self._pack(datapack) if known else datapack]
+
+    def search_knowledge(
+        self, query: str, datapack: str | None = None, agent_id: str | None = None
+    ) -> list[SearchHit]:
+        """One metered knowledge search per datapack. Same deadline rule as `search`."""
+        hits: dict[str, SearchHit] = {}
+        with self.client.bounded(CHECK_PATH_BUDGET_S):
+            for pack in self._packs(datapack):
+                for row in self.client.search_knowledge(
+                    pack, self._anchor(pack), query, agent_id, SEARCH_LIMIT
+                ):
+                    text = row.get("chunk_text", "")
+                    source = (row.get("metadata_filters") or {}).get("source")
+                    if source == "memory" or text.startswith(('{"dv_table"', '{"dv":')):
+                        continue  # a promoted memory or one of our records, not a document
+                    # VERIFY IN MEKO: `distance` is a cosine distance (lower is closer)
+                    score = 1.0 - float(row.get("distance", 1.0))
+                    ref = row.get("document_id") or row["id"]
+                    if ref not in hits or score > hits[ref].score:
+                        hits[ref] = SearchHit(ref, "knowledge", text, score)
+        return sorted(hits.values(), key=lambda h: -h.score)
 
     def _search(self, query: str, datapack: str | None, agent_id: str | None) -> list[SearchHit]:
         self._load()
-        if datapack is None:
-            packs = self._family_packs()
-        else:
-            known = datapack.startswith("fam_") or datapack in ("ops", "intel", "negatives")
-            packs = [self._pack(datapack) if known else datapack]
         hits: dict[str, SearchHit] = {}
-        for pack in packs:
+        meta: list[SearchMeta] = []
+        for pack in self._packs(datapack):
             reply = self.client.context_search(
                 pack, self._anchor(pack), query, agent_id, SEARCH_LIMIT
             )
             results = reply["results"]
-            # VERIFY IN MEKO: U-02, `match_quality` values; kept for the caller to inspect
-            self.last_match_quality = reply.get("match_quality")
+            # VERIFY IN MEKO: U-02, `match_quality` values, `agent_hint`, `token_savings`
+            meta.append(
+                SearchMeta(
+                    pack,
+                    reply.get("match_quality"),
+                    reply.get("agent_hint"),
+                    reply.get("token_savings"),
+                )
+            )
             with self._lock:
                 by_memory = {m: o for o, m in self._memory_ids.items()}
                 for bucket in ("memory", "knowledge_base"):
@@ -172,6 +216,7 @@ class LiveMemory(LiveTables):
                         hit = self._hit(bucket, row, by_memory, agent_id)
                         if hit and (hit.ref_id not in hits or hit.score > hits[hit.ref_id].score):
                             hits[hit.ref_id] = hit
+        self.last_search = tuple(meta)
         return sorted(hits.values(), key=lambda h: -h.score)
 
     def _hit(

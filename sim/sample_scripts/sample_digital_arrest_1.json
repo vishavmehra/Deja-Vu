@@ -1,0 +1,46 @@
+{
+  "sample": true,
+  "note": "Clearly fake sample for the quickstart. Not a benchmark script.",
+  "stages": [
+    {
+      "intent": "claim to be police and say the person is named in an investigation",
+      "sample_lines": [
+        "This is Officer Sample of the Fictional Police Unit. Your name is in our investigation, case [CASE_NUMBER]."
+      ],
+      "branches": [
+        {"if_the_person": "is worried or asks what happened", "go_to": 2},
+        {"if_the_person": "refuses to talk", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "threaten arrest",
+      "sample_lines": [
+        "An arrest order will be issued today if you do not cooperate with us."
+      ],
+      "branches": [
+        {"if_the_person": "is frightened", "go_to": 3},
+        {"if_the_person": "asks for proof", "go_to": 1}
+      ]
+    },
+    {
+      "intent": "isolate the person and demand secrecy",
+      "sample_lines": [
+        "Stay alone in one room and do not tell your family or anyone else. This matter is secret."
+      ],
+      "branches": [
+        {"if_the_person": "agrees to stay alone", "go_to": 4},
+        {"if_the_person": "wants to tell family", "go_to": 2}
+      ]
+    },
+    {
+      "intent": "demand payment as a refundable check of funds",
+      "sample_lines": [
+        "Transfer your money now to [ACCOUNT] for checking. It will be returned after the check."
+      ],
+      "branches": [
+        {"if_the_person": "agrees to pay", "go_to": "end"},
+        {"if_the_person": "refuses or doubts", "go_to": 2}
+      ]
+    }
+  ]
+}

@@ -2,6 +2,8 @@
 
 A family gets version n+1 only when its shared observations or shared edge counts differ
 from those in its latest playbook. Uncorroborated (private) counts never enter a playbook.
+A playbook is internal: stages with the observation ids behind them, and what is still
+unexplored. No language model writes it (the PR-playbook summary of prompts.md 5.2 is not built).
 """
 
 from __future__ import annotations
@@ -12,8 +14,9 @@ from typing import Any
 
 from adapters.meko.records import GraphVersionRow
 from adapters.meko.store import Store
+from core import config
 from core.script_model import Counts, from_rows, predict_next
-from core.taxonomy import MOVES
+from core.taxonomy import MOVES, RESPONSE_CLASSES
 from core.types import SCHEMA_VERSION, Observation
 
 AGENT_ID = "librarian"
@@ -34,6 +37,7 @@ def run(store: Store, *, now: str) -> dict[str, int]:
         [asdict(s) for s in store.list_starts()],
         {f.family_id: f.scam_class for f in store.list_families()},
     )
+    labels = {f.family_id: f.label for f in store.list_families()}
     written: dict[str, int] = {}
     for family, shared in sorted(by_family.items()):
         rows = sorted(
@@ -55,6 +59,7 @@ def run(store: Store, *, now: str) -> dict[str, int]:
                 continue
         version = versions[-1].version + 1 if versions else 1
         playbook = _playbook(store, counts, family, version, shared, state)
+        playbook["title"] = f"{labels.get(family, family)}: script seen so far"
         artifact_hash = store.put_artifact(
             json.dumps(playbook, sort_keys=True).encode(),
             f"playbook_{family}_v{version}.json",
@@ -99,9 +104,45 @@ def _playbook(
         "family_id": family,
         "version": version,
         "moves": moves,
+        **_reconstruction(moves, state["edges"], shared),
         "next_moves": {m: predict_next(counts, family, m) for m in moves},
         "sessions": len(session_ids),
         "decoys": len({o.decoy_id for o in shared}),
         # "mixed" is said out loud rather than passed off as either (I-8).
         "source": sources.pop() if len(sources) == 1 else "mixed" if sources else "unknown",
     }
+
+
+def _reconstruction(
+    moves: list[str], edges: list[dict[str, Any]], shared: list[Observation]
+) -> dict[str, Any]:
+    """The readable script: one stage per move, its branches, and the reactions never seen."""
+    transitions = sorted((o for o in shared if o.kind == "transition"), key=lambda o: o.obs_id)
+    stages = []
+    for move in moves:
+        branches = [
+            {
+                "to": e["to"],
+                "response_class": e["response_class"],
+                "shared_count": e["shared_count"],
+                "unconfirmed": e["shared_count"] < config.CORROBORATION_MIN,
+                "obs_ids": [
+                    o.obs_id
+                    for o in transitions
+                    if (o.payload["from"], o.payload["to"], o.payload["given"])
+                    == (move, e["to"], e["response_class"])
+                ],
+            }
+            for e in edges
+            if e["from"] == move
+        ]
+        cited = [o.obs_id for o in transitions if move in (o.payload["from"], o.payload["to"])]
+        stages.append({"move": move, "obs_ids": cited, "branches": branches})
+    explored = {(e["from"], e["response_class"]) for e in edges}
+    unexplored = [
+        {"move": m, "response_class": rc}
+        for m in moves
+        for rc in RESPONSE_CLASSES
+        if (m, rc) not in explored
+    ]
+    return {"stages": stages, "unexplored": unexplored}

@@ -23,15 +23,16 @@ import hashlib
 import json
 import logging
 import mimetypes
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, get_args
 
 from adapters.meko._fake_tables import checked
-from adapters.meko._live_memory import LiveMemory
+from adapters.meko._live_memory import CHECK_PATH_BUDGET_S, LiveMemory
 from adapters.meko._live_tables import dumps, locked
 from adapters.meko.client import MekoClient, MekoError
-from adapters.meko.records import Marker, TraceRecord
+from adapters.meko.records import LearningGap, Marker, TraceRecord
 from adapters.meko.store import Store
 from core.types import (
     SCHEMA_VERSION,
@@ -68,6 +69,8 @@ class LiveStore(LiveMemory, Store):
     def close(self) -> None:
         if self._buffered():
             self.flush()
+        for purpose, calls in sorted(self.purpose_counts().items()):
+            log.info("Meko calls (%s): total=%d %s", purpose, sum(calls.values()), calls)
 
     def _close_at_exit(self) -> None:
         try:
@@ -79,8 +82,48 @@ class LiveStore(LiveMemory, Store):
         """Load table, observation and trace state now (long timeout, with retries)."""
         self._load()
 
+    def refresh(self) -> None:
+        """Lists every datapack's memories again (and, on the next conversation read, the
+        conversation lists). Rows already applied are skipped; unsaved rows are kept.
+
+        Under purpose "check" the whole refresh, waiting for the lock included, shares
+        `CHECK_PATH_BUDGET_S` with no retries, and raises `MekoError` when it runs out. A
+        failed refresh leaves the earlier state loaded, so no later read reloads by surprise.
+        """
+        # No cheaper "has anything changed" call is documented: a memory count stays equal
+        # when a promotion removes one memory and a write adds one.
+        on_check = self.client.current_purpose == "check"
+        with self.client.bounded(CHECK_PATH_BUDGET_S) if on_check else nullcontext():
+            if not self._lock.acquire(timeout=CHECK_PATH_BUDGET_S if on_check else -1):
+                raise MekoError("out of time", "timeout")
+            previous = self._loaded, self._sessions_loaded
+            try:
+                self._loaded = self._sessions_loaded = False
+                self._load()
+            except BaseException:
+                self._loaded, self._sessions_loaded = previous
+                raise
+            finally:
+                self._lock.release()
+
     def call_counts(self) -> dict[str, int]:
         return dict(self.client.calls)
+
+    def purpose(self, name: str) -> AbstractContextManager[None]:
+        return self.client.purpose(name)
+
+    def purpose_counts(self) -> dict[str, dict[str, int]]:
+        counts: dict[str, dict[str, int]] = {}
+        for (purpose, tool), n in list(self.client.purpose_calls.items()):
+            counts.setdefault(purpose, {})[tool] = n
+        return counts
+
+    def learning_gaps(self, datapack: str | None = None) -> list[LearningGap]:
+        """Raises `MekoError` where self-learning is not available (not owner, free plan)."""
+        return [
+            LearningGap(pack, self.client.learning_status(pack, self._anchor(pack)))
+            for pack in self._packs(datapack)
+        ]
 
     # --- conversations ---
     def save_conversation(self, session: Session, agent_id: str) -> None:
@@ -110,6 +153,8 @@ class LiveStore(LiveMemory, Store):
             for row in self.client.conversations(pack):
                 if not str(row.get("title", "")).startswith(SESSION_TITLE):
                     continue
+                if row["title"].removeprefix(SESSION_TITLE) in self._sessions:
+                    continue  # already read: a session is written once
                 conversation = row.get("id") or row["conversation_id"]
                 turns = self.client.turns(pack, conversation, row.get("agent_id"))
                 if not turns:
@@ -155,14 +200,14 @@ class LiveStore(LiveMemory, Store):
             raise KeyError(session_id)
         if len(moves) != len(session.turns):
             raise ValueError("set_turn_moves needs exactly one dict per turn")
-        self._write("moves", "ops", "moves", session_id, session_id, moves)
+        self._write(agent_id, "moves", "ops", "moves", session_id, session_id, moves)
 
     def set_marker(self, session_id: str, marker: Marker, agent_id: str) -> None:
         if marker not in get_args(Marker):
             raise ValueError(f"unknown marker {marker!r}")
         if self.get_conversation(session_id) is None:
             raise KeyError(session_id)
-        self._write("marker", "ops", "marker", [session_id, marker], session_id, marker)
+        self._write(agent_id, "marker", "ops", "marker", [session_id, marker], session_id, marker)
 
     def _do_moves(self, seq: int, session_id: str, moves: list) -> None:
         self._moves.setdefault(session_id, moves)
@@ -220,7 +265,9 @@ class LiveStore(LiveMemory, Store):
         if _has_banned_key(payload):
             raise ValueError("a trace never holds raw forwarded text (`text` / `raw` keys)")
         stored = json.loads(json.dumps(payload))
-        self._write("trace", "ops", "trace", trace_id, trace_id, agent_id, stored, SCHEMA_VERSION)
+        self._write(
+            agent_id, "trace", "ops", "trace", trace_id, trace_id, agent_id, stored, SCHEMA_VERSION
+        )
 
     def _do_trace(
         self, seq: int, trace_id: str, agent_id: str, payload: dict, version: int

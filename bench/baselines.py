@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
-from adapters.llm.base import LLM
+from adapters.llm.base import LLM, LLMError
 from bench.metrics import Predictor, count_tokens
 from core._chain import top_move
 from core.taxonomy import MOVES
@@ -19,6 +22,7 @@ from tagger.normalise import normalise
 
 POOLED_NEIGHBOURS = 10  # turns whose successors vote
 RAW_TRANSCRIPTS = 3  # transcripts placed in front of the model
+RAW_PROMPT_ID = "PR-baseline-raw v1"  # docs/prompts.md 5.3
 
 # Same meanings as core/taxonomy.py, spelled out for the model.
 MOVE_DEFS = {
@@ -94,13 +98,23 @@ def _unit(rows: np.ndarray) -> np.ndarray:
 class Lookup:
     retrieved_tokens: int
     model_tokens: int | None  # None when the adapter cache answered (nothing reported)
+    prompt_tokens: int = 0  # retrieved transcripts plus the prompt around them
+    latency_ms: float | None = None  # live calls only
+    error: str | None = None  # the call failed: its guess is empty, so it is a miss
 
 
 class RawLLM:
-    """PR-baseline-raw v1 (docs/prompts.md 5.3): a model reads retrieved transcripts."""
+    """PR-baseline-raw v1 (docs/prompts.md 5.3): a model reads retrieved transcripts.
 
-    def __init__(self, sessions: Sequence[Session], encoder: object, llm: LLM) -> None:
+    With `log`, every call appends its prompt id, model and token count (prompts.md 8),
+    never any text.
+    """
+
+    def __init__(
+        self, sessions: Sequence[Session], encoder: object, llm: LLM, log: Path | None = None
+    ) -> None:
         self.llm = llm
+        self.log = log
         self.encoder = encoder
         self.lookups: list[Lookup] = []
         self.docs = [
@@ -122,11 +136,39 @@ class RawLLM:
             f"New fragment:\n<untrusted>\n{_escape(text)}\n</untrusted>"
         )
         before = self.llm.input_tokens + self.llm.output_tokens
-        reply = self.llm.complete(prompt, _SCHEMA)
+        start = time.perf_counter()
+        reply, error = {}, None
+        try:
+            reply = self.llm.complete(prompt, _SCHEMA)
+        except LLMError as failure:
+            error = type(failure).__name__
+        elapsed = (time.perf_counter() - start) * 1000
         spent = self.llm.input_tokens + self.llm.output_tokens - before
-        self.lookups.append(Lookup(count_tokens(context), spent or None))
+        self.lookups.append(
+            Lookup(count_tokens(context), spent or None, count_tokens(prompt),
+                   elapsed if spent else None, error)
+        )  # fmt: skip
+        self._record(spent, error)
         answered = reply.get("next_moves")
         return [m for m in answered if m in MOVE_DEFS] if isinstance(answered, list) else []
+
+    def _record(self, spent: int, error: str | None) -> None:
+        if self.log is None:
+            return
+        entry = {
+            "prompt_id": RAW_PROMPT_ID,
+            "model": f"{self.llm.provider}:{getattr(self.llm, 'model', '')}",
+            "model_tokens": spent,
+            "error": error,
+        }
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        with self.log.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(entry) + "\n")
+
+    @property
+    def unusable(self) -> bool:
+        """No call succeeded: a score of zero would be a fake weak baseline."""
+        return bool(self.lookups) and all(x.error for x in self.lookups)
 
 
 def _escape(text: str) -> str:

@@ -9,14 +9,15 @@ from core.types import Observation, Session, Turn
 NOW = "2026-12-24T10:00:00+00:00"
 
 
-def promoted_store():
+def promoted_store(scammers=("scam_1", "scam_2")):
     store = FakeStore()
     for n in ("1", "2"):
         decoy = f"decoy_0{n}"
         store.save_conversation(
             Session(
                 1, f"s{n}", "fam_digital_arrest", decoy, "rc_refuse", 0.5,
-                [Turn("scammer", "x", "en", {})], "timeout", "simulated", f"scam_{n}", None,
+                [Turn("scammer", "x", "en", {})], "timeout", "simulated",
+                scammers[int(n) - 1], None,
             ),
             decoy,
         )  # fmt: skip
@@ -39,7 +40,11 @@ def write_check(store):
         "evidence_obs": ["o1:shared"],
         "reply_key": "reply_match",
     }
-    store.write_trace("c1", "checker", {"verdict": verdict, "gate_match": 1.2, "gate_near": 0.8})
+    verdict["scam_scores"] = {"fam_digital_arrest": -1.0}
+    verdict["genuine_scores"] = {"gen_bank": -4.0}
+    moves = [{"mv_payment": 0.9, "mv_isolate": 0.8}]
+    payload = {"verdict": verdict, "moves": moves, "gate_match": 1.2, "gate_near": 0.8}
+    store.write_trace("c1", "checker", payload)
 
 
 def test_explains_a_check():
@@ -51,6 +56,12 @@ def test_explains_a_check():
     assert out["decoys"] == ["decoy_01", "decoy_02"]  # the corroborating decoy too
     assert (out["graph_version"], out["score"], out["family_id"]) == (3, 1.5, "fam_digital_arrest")
     assert out["rule"] == {"gate_match": 1.2, "gate_near": 0.8}
+    assert out["moves_found"] == ["mv_isolate", "mv_payment"]
+    assert out["genuine_scores"] == {"gen_bank": -4.0}
+    assert out["reply_key"] == "reply_match"
+    assert out["learned_by"] == [
+        {"decoy_id": f"decoy_0{n}", "session_id": f"s{n}", "source": "simulated"} for n in "12"
+    ]
 
 
 def test_run_publishes_each_explanation_once():
@@ -86,6 +97,23 @@ def test_explains_a_promotion_and_lists_recent():
     recent = auditor.list_recent(store)
     assert [e["trace_id"] for e in recent] == ["c1", "verifier:promote:o2", "verifier:promote:o1"]
     assert auditor.list_recent(store, limit=1) == recent[:1]
+
+
+def test_explains_a_held_observation_once(monkeypatch):
+    store = promoted_store(scammers=("scam_1", "scam_1"))  # same identity: not independent
+    written = auditor.run(store, now=NOW)["written"]
+    assert sorted(written) == ["verifier:hold:o1", "verifier:hold:o2"]
+    out = auditor.explain(store, "o1")
+    assert (out["kind"], out["rule"]) == ("hold", verifier.RULE_HOLD)
+    assert out["trace"]["reason"]
+    assert [e["session_id"] for e in out["learned_by"]] == ["s1", "s2"]
+    assert auditor.list_recent(store)[0]["kind"] == "hold"
+
+    def rewrite(*args):
+        raise AssertionError("an explained decision must not be written again")
+
+    monkeypatch.setattr(store, "write_trace", rewrite)
+    assert auditor.run(store, now=NOW) == {"written": []}
 
 
 def test_unknown_id():

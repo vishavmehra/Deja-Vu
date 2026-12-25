@@ -1,11 +1,22 @@
-"""Store wrapper that counts calls (Meko free quotas are lifetime) and notes rounds."""
+"""Store wrapper that notes rounds and reads the adapter's call counter.
+
+A "call" is one remote Meko operation (docs/performance.md 4.1), and only the adapter can
+see them all (4.6). So the figure comes from `Store.call_counts`: list calls made by
+`refresh` are in it, bookkeeping such as `purpose` and `last_search` is not. A store that
+counts nothing (the test fake) gives no Meko figure at all.
+"""
 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Any
 
 from adapters.meko.store import Store
+
+# Not store operations: left out of the method tally that `summary` prints.
+_BOOKKEEPING = {"refresh", "flush", "warm", "call_counts"}
 
 
 def round_of(assign_id: str) -> int:
@@ -20,11 +31,18 @@ class CountingStore:
     per-round figures can be rebuilt afterwards without reading the store again.
     """
 
-    def __init__(self, inner: Store) -> None:
+    def __init__(self, inner: Store, meter: Callable[[], int] | None = None) -> None:
+        """`meter` reads the language model's token total, to split it by round."""
         self.inner = inner
-        self.calls: Counter[str] = Counter()
+        self.meter = meter
+        self._start = meter() if meter else 0
+        self._start_calls = self._remote_calls()
+        self.calls_by_round: dict[int, int] = {}  # cumulative Meko calls, at each round's end
+        self.tokens_by_round: dict[int, int] = {}  # cumulative, at the end of each round
+        self.calls: Counter[str] = Counter()  # store methods used, not Meko calls
         self.turns_saved = 0
         self.round = 0
+        self._assigned = False
         self.promoted_round: dict[str, int] = {}
 
     def __getattr__(self, name: str) -> Any:
@@ -33,9 +51,17 @@ class CountingStore:
             return target
 
         def call(*args: Any, **kwargs: Any) -> Any:
-            self.calls[name] += 1
-            if name == "create_assignment":
-                self.round = round_of(args[0].assign_id)
+            if name not in _BOOKKEEPING:
+                self.calls[name] += 1
+            if name == "refresh" and self._assigned:  # the runner does this at round start
+                self.close_round()
+                self.round += 1
+                self._assigned = False
+            elif name == "create_assignment":
+                new = round_of(args[0].assign_id)
+                if new > self.round:
+                    self.close_round()
+                self.round, self._assigned = new, True
             elif name == "save_conversation":
                 self.turns_saved += len(args[0].turns)
             result = target(*args, **kwargs)
@@ -46,9 +72,28 @@ class CountingStore:
 
         return call
 
+    def purpose(self, name: str) -> AbstractContextManager[None]:
+        return self.inner.purpose(name)
+
+    def purpose_counts(self) -> dict[str, dict[str, int]]:
+        return self.inner.purpose_counts()
+
+    def _remote_calls(self) -> int | None:
+        counts = self.inner.call_counts()
+        return sum(counts.values()) if counts else None
+
+    def close_round(self) -> None:
+        """Note the tokens and Meko calls up to now against the round that is ending."""
+        if self.meter:
+            self.tokens_by_round[self.round] = self.meter() - self._start
+        if (total := self._remote_calls()) is not None:
+            self.calls_by_round[self.round] = total - (self._start_calls or 0)
+
     def summary(self) -> str:
+        total = self._remote_calls()
+        meko = "not counted" if total is None else total - (self._start_calls or 0)
         parts = " ".join(f"{k}={v}" for k, v in sorted(self.calls.items()))
         return (
-            f"store calls: total={sum(self.calls.values())} "
+            f"store calls: total={sum(self.calls.values())} meko_calls={meko} "
             f"conversation_turns={self.turns_saved} ({parts})"
         )

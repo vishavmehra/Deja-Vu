@@ -6,7 +6,7 @@ import random
 import pytest
 
 from core import config, script_model
-from core._chain import effective
+from core._chain import effective, moves_present, top_move
 from core.script_model import Counts, class_dist, next_dist, update_counts
 from core.taxonomy import FAMILY_CLASS, MOVES, RESPONSE_CLASSES
 from core.types import Session, Turn
@@ -211,3 +211,69 @@ def test_move_occupancy_backs_off_to_the_scam_class():
     new = script_model.move_occupancy_dist(counts, "fam_new")
     assert new[0] == pytest.approx(new[1])
     assert new[0] > new[2]
+
+
+def test_moves_present_and_top_move():
+    mixed = Turn("scammer", "", "en", {C: 0.9, A: 0.9, B: config.TAG_MIN})
+    assert moves_present(mixed) == [A, C]  # taxonomy order; TAG_MIN itself is not enough
+    assert top_move(mixed) == A  # a tie goes to taxonomy order
+    assert top_move(turn()) is None
+
+
+def test_start_distribution_is_add_alpha_smoothed():
+    start = script_model.start_dist(build(chain(B, A), chain(B)), FAM)
+    alpha = config.GLOBAL_ALPHA
+    assert start.sum() == pytest.approx(1.0)
+    assert start[1] == pytest.approx((2 + alpha) / (2 + 12 * alpha))
+
+
+def test_transition_matrix_rows_sum_to_one():
+    counts = build(chain(A, B, C))
+    for rc in (None, "rc_refuse"):
+        matrix = script_model.transition_matrix(counts, FAM, rc)
+        assert matrix.shape == (12, 12)
+        assert matrix.sum(axis=1) == pytest.approx([1.0] * 12)
+
+
+def _random_history(rng: random.Random, propensity: float | None = None) -> Counts:
+    return build(
+        *(
+            chain(
+                *rng.choices(MOVES[:5], k=4),
+                family=rng.choice(list(FAMILY_CLASS)),
+                propensity=propensity or rng.uniform(0.01, 1),
+            )
+            for _ in range(8)
+        )
+    )
+
+
+def test_more_evidence_for_a_step_never_lowers_it():
+    """Equal propensities only: see the counterexample below."""
+    for seed in range(50):
+        rng = random.Random(seed)
+        counts = _random_history(rng, propensity=0.5)
+        a, b = rng.choice(MOVES[:5]), rng.choice(MOVES)
+        more = update_counts(counts, chain(a, b, propensity=0.5), shared=True)
+        assert next_dist(more, FAM, a)[b] >= next_dist(counts, FAM, a)[b] - 1e-12, seed
+
+
+def test_counterexample_mixed_propensities_can_lower_a_seen_step():
+    # D-21: weights are scaled to the number of observations. A new low-weight A -> B
+    # sighting adds a whole observation to the row, mostly to the heavier A -> C.
+    counts = build(chain(A, B, propensity=1.0), chain(A, C, propensity=0.01))
+    more = update_counts(counts, chain(A, B, propensity=1.0), shared=True)
+    assert next_dist(more, FAM, A)[B] < next_dist(counts, FAM, A)[B]
+
+
+def test_more_family_data_moves_from_the_class_prior_towards_the_data():
+    classes = {**FAMILY_CLASS, "fam_new": "impersonation"}
+    prior = build(*[chain(A, B)] * 30)
+    seen = []
+    counts = Counts(prior.edges, prior.starts, classes)
+    for _ in range(4):
+        seen.append(next_dist(counts, "fam_new", A)[C])
+        for _ in range(5):
+            counts = update_counts(counts, chain(A, C, family="fam_new"), shared=True)
+    assert seen == sorted(seen)
+    assert seen[0] < seen[-1]

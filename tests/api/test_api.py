@@ -218,6 +218,31 @@ def test_bench_keeps_sources_apart(client: TestClient) -> None:
     assert [r["value"] for r in body["simulated"]] == [0.75]
 
 
+def test_bench_serves_only_the_latest_run_of_each_condition(client: TestClient) -> None:
+    rows = (("a", "shared_on", 0.1), ("a", "shared_off", 0.2), ("b", "shared_on", 0.3))
+    for run_id, condition, value in rows:
+        row = BenchmarkRow(
+            run_id=run_id, seed=7, condition=condition, metric="m", value=value, n=4,
+            ci_low=0.0, ci_high=1.0, source="simulated",
+        )  # fmt: skip
+        client.app.state.store.add_benchmark_row(row, "t")
+    body = client.get("/bench/latest", headers=AUTH).json()
+    assert [r["value"] for r in body["simulated"]] == [0.2, 0.3]
+    assert body["real"] == []
+
+
+@pytest.mark.parametrize("content", [b"\xffsecret words", b"[" * 30_000])
+def test_undecodable_body_still_gets_the_fixed_reply(client: TestClient, content: bytes) -> None:
+    headers = {"Content-Type": "application/json", "Origin": ORIGIN}
+    response = client.post("/check", content=content, headers=headers)
+    assert response.status_code == 422
+    assert response.json() == {
+        "reply": replies.reply("no_match", None, [], "en"),
+        "code": "invalid_request",
+    }
+    assert response.headers["access-control-allow-origin"] == ORIGIN
+
+
 def test_published_explanation_wins_over_the_raw_trace(client: TestClient) -> None:
     store = client.app.state.store
     store.write_trace("c1", "checker", {"verdict": {"evidence_obs": []}})
@@ -227,14 +252,14 @@ def test_published_explanation_wins_over_the_raw_trace(client: TestClient) -> No
     assert body == {**explanation, "check_id": "c1"}
 
 
-def test_families_missing_mass_is_the_last_round_of_the_latest_run(client: TestClient) -> None:
-    rows = (("old", "r09", 0.9), ("new", "r02", 0.2), ("new", "r01", 0.6))
-    for run_id, tag, value in rows:
+def _add_rows(client: TestClient, *rows: tuple[str, str, str, float], seed: int = 7) -> None:
+    """Simulated rows of (run_id, condition, metric, value), in write order."""
+    for run_id, condition, metric, value in rows:
         row = BenchmarkRow(
             run_id=run_id,
-            seed=7,
-            condition="shared_on",
-            metric=f"missing_mass@{tag}",
+            seed=seed,
+            condition=condition,
+            metric=metric,
             value=value,
             n=4,
             ci_low=0.0,
@@ -242,8 +267,55 @@ def test_families_missing_mass_is_the_last_round_of_the_latest_run(client: TestC
             source="simulated",
         )
         client.app.state.store.add_benchmark_row(row, "t")
-    [family] = client.get("/families", headers=AUTH).json()
-    assert family["missing_mass"] == 0.2
+
+
+def _mass(client: TestClient) -> dict[str, tuple]:
+    keys = ("missing_mass", "missing_mass_scope", "missing_mass_source")
+    families = client.get("/families", headers=AUTH).json()
+    return {f["family_id"]: tuple(f[k] for k in keys) for f in families}
+
+
+def test_families_missing_mass_is_the_last_round_of_the_latest_run(client: TestClient) -> None:
+    _add_rows(
+        client,
+        ("old", "shared_on", "missing_mass@r09", 0.9),
+        ("new", "shared_on", "missing_mass@r02", 0.2),
+        ("new", "shared_on", "missing_mass@r01", 0.6),
+    )
+    assert _mass(client) == {"fam_x": (0.2, "all_families", "simulated")}
+
+
+def test_family_shows_its_own_missing_mass_or_the_overall_one(client: TestClient) -> None:
+    store = client.app.state.store
+    store.upsert_family(Family("fam_y", "Y", "impersonation", "2026-12-24T00:00:00Z"), "t")
+    assert _mass(client)["fam_y"] == (None, "all_families", None)
+    _add_rows(
+        client,
+        ("old", "shared_on;family=fam_x", "missing_mass@r09", 0.9),
+        ("new", "shared_on;family=fam_x", "missing_mass@r02", 0.3),
+        ("new", "shared_on;family=fam_x", "missing_mass@r01", 0.7),
+        ("new", "shared_off;family=fam_y", "missing_mass@r02", 0.8),
+        ("new", "shared_on", "missing_mass@r02", 0.5),
+    )
+    mean = "shared_on;family=fam_x;mean of seeds 7,8; range across seeds"
+    _add_rows(client, ("mean", mean, "missing_mass@r02", 0.1), seed=-1)
+    assert _mass(client) == {
+        "fam_x": (0.3, "family", "simulated"),
+        "fam_y": (0.5, "all_families", "simulated"),
+    }
+
+
+def test_bench_drops_breakdown_rows_of_superseded_runs(client: TestClient) -> None:
+    _add_rows(
+        client,
+        ("a", "shared_on;family=fam_x", "missing_mass@r01", 0.1),
+        ("a", "shared_on;token_savings not returned", "searches_without_token_savings", 1.0),
+        ("b", "shared_on;datapack=ops", "meko_token_savings.tokens_saved", 2.0),
+        ("b", "shared_on", "meko_calls@r01", 3.0),
+        ("m", "shared_on;mean of seeds 7,8; range across seeds", "meko_calls@r01", 4.0),
+    )
+    body = client.get("/bench/latest", headers=AUTH).json()
+    assert [r["value"] for r in body["simulated"]] == [2.0, 3.0, 4.0]
 
 
 @pytest.mark.parametrize("lang", ["en", "hi"])

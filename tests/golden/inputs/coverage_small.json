@@ -1,0 +1,107 @@
+{
+ "sessions": [
+  {
+   "session_id": "s1",
+   "family": "fam_digital_arrest",
+   "response_class": "rc_comply",
+   "propensity": 0.5,
+   "moves": [
+    "mv_authority",
+    "mv_accusation",
+    "mv_threat",
+    "mv_isolate",
+    "mv_handoff",
+    "mv_payment"
+   ]
+  },
+  {
+   "session_id": "s2",
+   "family": "fam_digital_arrest",
+   "response_class": "rc_comply",
+   "propensity": 0.25,
+   "moves": [
+    "mv_authority",
+    "mv_accusation",
+    "mv_isolate",
+    "mv_handoff",
+    "mv_proof_prop",
+    "mv_payment"
+   ]
+  },
+  {
+   "session_id": "s3",
+   "family": "fam_digital_arrest",
+   "response_class": "rc_refuse",
+   "propensity": 0.1,
+   "moves": [
+    "mv_authority",
+    "mv_accusation",
+    "mv_threat",
+    "mv_threat",
+    "mv_isolate"
+   ]
+  },
+  {
+   "session_id": "s4",
+   "family": "fam_digital_arrest",
+   "response_class": "rc_question",
+   "propensity": 0.5,
+   "moves": [
+    "mv_authority",
+    "mv_proof_prop",
+    "mv_threat",
+    "mv_block_verify"
+   ]
+  },
+  {
+   "session_id": "s5",
+   "family": "fam_digital_arrest",
+   "response_class": "rc_verify",
+   "propensity": 0.2,
+   "moves": [
+    "mv_authority",
+    "mv_accusation",
+    "mv_block_verify",
+    "mv_isolate",
+    "mv_threat"
+   ]
+  },
+  {
+   "session_id": "s6",
+   "family": "fam_digital_arrest",
+   "response_class": "rc_family",
+   "propensity": 0.05,
+   "moves": [
+    "mv_authority",
+    "mv_threat",
+    "mv_block_verify",
+    "mv_isolate"
+   ]
+  },
+  {
+   "session_id": "s7",
+   "family": "fam_investment",
+   "response_class": "rc_comply",
+   "propensity": 0.5,
+   "moves": [
+    "mv_rapport",
+    "mv_reward",
+    "mv_install",
+    "mv_payment"
+   ]
+  },
+  {
+   "session_id": "s8",
+   "family": "fam_investment",
+   "response_class": "rc_stall",
+   "propensity": 0.125,
+   "moves": [
+    "mv_rapport",
+    "mv_reward",
+    "mv_urgency",
+    "mv_payment"
+   ]
+  }
+ ],
+ "seed": 7
+}

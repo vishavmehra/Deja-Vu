@@ -1,4 +1,4 @@
-"""Auditor: "why was this flagged / promoted?" (flow section 10). No model, no prose.
+"""Auditor: "why was this flagged, promoted or held back?" (flow 6 and 10). No model, no prose.
 
 `run` publishes each explanation as a trace, `auditor:explain:<trace_id>`, which the API
 serves; `api/` never imports this module. Explanations are structured data for the
@@ -21,7 +21,7 @@ from core.types import to_dict
 
 AGENT_ID = "auditor"
 PREFIX = f"{AGENT_ID}:explain:"
-_DECISIONS = {"promote", "quarantine", "entity"}
+_DECISIONS = {"promote", "quarantine", "hold", "entity"}
 
 
 def run(store: Store, *, now: str, ids: list[str] | None = None) -> dict[str, list[str]]:
@@ -32,6 +32,8 @@ def run(store: Store, *, now: str, ids: list[str] | None = None) -> dict[str, li
     """
     written = []
     for trace_id in ids if ids is not None else [r.trace_id for r in _decisions(store)]:
+        if store.read_trace(PREFIX + trace_id) is not None:  # published once, never rewritten
+            continue
         explanation = explain(store, trace_id)
         key = PREFIX + explanation["trace_id"]
         if store.read_trace(key) is None:
@@ -41,7 +43,10 @@ def run(store: Store, *, now: str, ids: list[str] | None = None) -> dict[str, li
 
 
 def explain(store: Store, check_or_event_id: str) -> dict[str, Any]:
-    """Explain a trace id (check or event) or an observation id. KeyError if neither."""
+    """Explain a trace id (check or event) or an observation id. KeyError if neither.
+
+    Keys follow the order of flow section 10.
+    """
     record = store.read_trace(check_or_event_id) or _verifier_trace(store, check_or_event_id)
     if record is None:
         raise KeyError(check_or_event_id)
@@ -52,10 +57,13 @@ def explain(store: Store, check_or_event_id: str) -> dict[str, Any]:
     memories = [known[i] for i in wanted if i in known]
 
     decoys = {o.decoy_id for o in memories} | set(payload.get("decoy_ids", []))
+    learned = {(o.decoy_id, o.session_id) for o in memories}
     for obs in memories:  # the decoys that corroborated a memory learned it too
         promotion = _verifier_trace(store, obs.obs_id)
         if promotion is not None:
             decoys |= set(promotion.payload.get("decoy_ids", []))
+            sources = [known[i] for i in promotion.payload.get("obs_ids", []) if i in known]
+            learned |= {(o.decoy_id, o.session_id) for o in sources}
 
     kind = _kind(payload) or payload.get("action", "event")
     rule = payload.get("rule")
@@ -65,20 +73,35 @@ def explain(store: Store, check_or_event_id: str) -> dict[str, Any]:
         "trace_id": record.trace_id,
         "agent_id": record.agent_id,
         "kind": kind,
-        "rule": rule,
+        "moves_found": sorted({move for turn in payload.get("moves", []) for move in turn}),
         "family_id": fields.get("family_id") or (memories[0].family_id if memories else None),
         "state": fields.get("state"),
         "score": fields.get("score"),
-        "graph_version": fields.get("graph_version"),
+        "scam_scores": fields.get("scam_scores", {}),
+        "genuine_scores": fields.get("genuine_scores", {}),
+        "rule": rule,
         "memories": [to_dict(o) for o in memories],
         "missing_obs": [i for i in wanted if i not in known],
         "decoys": sorted(decoys),
+        "learned_by": [_session(store, decoy, sid) for decoy, sid in sorted(learned)],
+        "graph_version": fields.get("graph_version"),
+        "reply_key": fields.get("reply_key"),
         "trace": payload,  # the store rejects raw forwarded text in traces
     }
 
 
+def _session(store: Store, decoy_id: str, session_id: str) -> dict[str, Any]:
+    """Which decoy learned it where; `source` keeps real and simulated apart."""
+    session = store.get_conversation(session_id)
+    return {
+        "decoy_id": decoy_id,
+        "session_id": session_id,
+        "source": session.source if session else None,
+    }
+
+
 def list_recent(store: Store, limit: int = 20) -> list[dict[str, Any]]:
-    """Latest decisions (checks, promotions, quarantines, entities), newest first."""
+    """Latest decisions (checks, promotions, quarantines, holds, entities), newest first."""
     return [
         {
             "trace_id": r.trace_id,
@@ -104,10 +127,12 @@ def _decisions(store: Store) -> list[TraceRecord]:
 
 def _verifier_trace(store: Store, obs_id: str) -> TraceRecord | None:
     base = obs_id.partition(":")[0]
-    # quarantine first: it is the later decision when both exist
-    return store.read_trace(f"verifier:quarantine:{base}") or store.read_trace(
-        f"verifier:promote:{base}"
-    )
+    # latest decision first: a held observation may be quarantined or promoted afterwards
+    for action in ("quarantine", "promote", "hold"):
+        record = store.read_trace(f"verifier:{action}:{base}")
+        if record is not None:
+            return record
+    return None
 
 
 def main(argv: list[str] | None = None) -> None:

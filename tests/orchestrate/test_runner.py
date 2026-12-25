@@ -2,7 +2,8 @@
 
 import functools
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -13,9 +14,10 @@ from adapters.meko.client import MekoError
 from adapters.meko.fake import FakeStore
 from adapters.meko.store import LiveStore
 from orchestrate import runner
+from sim.scammer import DEFAULT_SCRIPTS_DIR
 
 NOW = "2026-12-24T10:00:00+00:00"
-AGENTS = ("strategist", "decoy", "cartographer", "verifier", "tracer", "librarian")
+AGENTS = ("strategist", "decoy", "cartographer", "verifier", "tracer", "librarian", "auditor")
 LINES = {
     "authority": "I am calling from the department.",
     "threat": "A case will be filed today.",
@@ -135,7 +137,7 @@ def test_no_return_value_reaches_another_agent(
         module = getattr(runner, name)
         monkeypatch.setattr(module, "run", spy(name, module.run))
     _run(FakeStore(), scripts, rounds=2, decoys=2)
-    one_round = ["strategist", "decoy", "decoy", "cartographer", "verifier", "tracer", "librarian"]
+    one_round = ["strategist", "decoy", "decoy", *AGENTS[2:]]
     assert calls == one_round * 2
 
 
@@ -148,6 +150,148 @@ def test_rate_limit_is_retried_then_skipped(scripts: Path, monkeypatch: pytest.M
     (summary,) = _run(FakeStore(), scripts, sleep=waits.append)
     assert summary["skipped"] == ["verifier"] and summary["traced"] == 6
     assert len(waits) == runner.ATTEMPTS - 1
+
+
+def test_call_limit_stops_before_the_next_round(
+    scripts: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Metered(FakeStore):
+        def call_counts(self) -> dict[str, int]:
+            return {"search": 10 * len(self.list_conversations())}
+
+    store = Metered()
+    with pytest.raises(SystemExit, match="stopped before round 1: 60 Meko calls"):
+        _run(store, scripts, rounds=3, max_calls=50)
+    assert len(store.list_conversations()) == 6
+    assert "store calls: total=60" in capsys.readouterr().out
+
+
+def test_auditor_explains_decisions_and_earlier_checks(scripts: Path) -> None:
+    store = FakeStore()
+    verdict = {"state": "no_match", "family_id": None, "evidence_obs": []}
+    store.write_trace("check:earlier", "checker", {"verdict": verdict, "moves": []})
+    (summary,) = _run(store, scripts)
+    assert store.read_trace("auditor:explain:check:earlier").payload["kind"] == "check"
+    assert summary["explained"] > 1  # the round's own promotions too
+
+
+def test_store_is_refreshed_once_a_round_and_counted_as_learning(
+    scripts: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events: list[str] = []
+
+    class Watched(FakeStore):
+        learning = False
+
+        def refresh(self) -> None:
+            events.append("refresh")
+
+        def flush(self) -> None:
+            assert self.learning
+            events.append("flush")
+
+        @contextmanager
+        def purpose(self, name: str) -> Iterator[None]:
+            assert name == "learn"
+            self.learning = True
+            yield
+            self.learning = False
+
+        def purpose_counts(self) -> dict[str, dict[str, int]]:
+            return {"learn": {"search": 2, "add": 3}}
+
+    def spy(name: str, real: Any) -> Any:
+        def run(store: Watched, *args: Any, **kwargs: Any) -> Any:
+            assert store.learning
+            events.append(name)
+            return real(store, *args, **kwargs)
+
+        return run
+
+    for name in AGENTS:
+        module = getattr(runner, name)
+        monkeypatch.setattr(module, "run", spy(name, module.run))
+    _run(Watched(), scripts, rounds=2, decoys=2)
+    one_round = ["refresh", "strategist", "decoy", "decoy", *AGENTS[2:], "flush"]
+    assert events == one_round * 2 + ["flush"]  # once more on the way out
+    assert "; by purpose: learn=5" in capsys.readouterr().out
+
+
+def test_round_is_skipped_when_the_store_cannot_be_refreshed(scripts: Path) -> None:
+    class Stale(FakeStore):
+        seen = 0
+
+        def refresh(self) -> None:
+            self.seen += 1
+            if self.seen <= runner.ATTEMPTS:  # every try of the first round
+                raise MekoError("boom", "network")
+
+    store = Stale()
+    waits: list[float] = []
+    first, second = _run(store, scripts, rounds=2, sleep=waits.append)
+    assert first["skipped"] == ["refresh"] and first["assigned"] == first["full_chats"] == 0
+    assert first.keys() == second.keys() and len(waits) == runner.ATTEMPTS - 1
+    assert second["skipped"] == [] and second["full_chats"] == 6
+    assert {a.assign_id.split(":")[1] for a in store.list_assignments()} == {"s7-r1"}
+
+
+def _mark_as_samples(scripts: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        (scripts / f"{name}.json").rename(scripts / f"sample_{name}.json")
+
+
+def test_sample_sessions_carry_the_tag_in_every_stored_id(scripts: Path) -> None:
+    _mark_as_samples(scripts, ("digital_arrest", "digital_arrest_2"))
+    store = FakeStore()
+    (summary,) = _run(store, scripts)
+    assert summary["round_id"] == "s7-sample-r0"
+    for session in store.list_conversations():
+        for stored in (session.session_id, session.assign_id, session.scammer_id):
+            assert "s7-sample-r0" in stored
+    (tagged,) = _run(store, scripts, run_tag="again")  # sample on sample is allowed
+    assert tagged["round_id"] == "s7-sample-again-r0"
+
+
+def test_mixed_script_folder_is_refused(scripts: Path) -> None:
+    _mark_as_samples(scripts, ("digital_arrest",))
+    store = FakeStore()
+    with pytest.raises(SystemExit, match="mixes sample and non-sample"):
+        _run(store, scripts)
+    assert not store.list_assignments()
+
+
+@pytest.mark.parametrize(("first", "found"), [("hidden", "hidden-script"), ("sample", "sample")])
+def test_one_store_never_holds_both_kinds(scripts: Path, first: str, found: str) -> None:
+    names = ("digital_arrest", "digital_arrest_2")
+    if first == "sample":
+        _mark_as_samples(scripts, names)
+    store = FakeStore()
+    _run(store, scripts)
+    if first == "sample":
+        for name in names:
+            (scripts / f"sample_{name}.json").rename(scripts / f"{name}.json")
+    else:
+        _mark_as_samples(scripts, names)
+    before = _state(store)
+    with pytest.raises(SystemExit, match=f"already holds {found} sessions"):
+        _run(store, scripts, run_tag="other")
+    assert _state(store) == before
+
+
+def test_sample_tag_is_reserved(scripts: Path) -> None:
+    with pytest.raises(ValueError, match="kept for sample scripts"):
+        _run(FakeStore(), scripts, run_tag="sample-x")
+
+
+def test_scripts_dir_flag_reaches_the_loader(
+    scripts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(runner, "get_store", FakeStore)
+    monkeypatch.setattr(runner, "run_rounds", lambda store, **kw: seen.append(kw["scripts_dir"]))
+    runner.main(["--rounds", "1", "--offline"])
+    runner.main(["--rounds", "1", "--offline", "--scripts-dir", str(scripts)])
+    assert seen == [DEFAULT_SCRIPTS_DIR, str(scripts)]
 
 
 class _Failing(FakeStore):
@@ -245,6 +389,22 @@ def test_chat_cut_short_is_counted_as_timeout(scripts: Path) -> None:
     assert summary["timeouts"] == 1 and summary["full_chats"] == 0
     assert summary["skipped"] == ["decoys"] and summary["traced"] == 1
     assert len(store.list_open_assignments()) == 5
+
+
+def test_scammer_reply_failure_saves_timeout_without_an_invented_turn(scripts: Path) -> None:
+    store = FakeStore()
+    calls: list[str] = []
+
+    def respond(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        if "choice" in schema["properties"]:
+            raise LLMError("reply does not match the schema")
+        calls.append(prompt)
+        return {"message": "I am calling.", "reply": "Who is this?", "consistent_reason": "x"}
+
+    (summary,) = _run(store, scripts, llm=FakeLLM(respond), decoys=1)
+    (session,) = store.list_conversations()
+    assert summary["timeouts"] == 1 and session.ended == "timeout"
+    assert [t.speaker for t in session.turns] == ["scammer", "target"]
 
 
 @pytest.mark.parametrize(

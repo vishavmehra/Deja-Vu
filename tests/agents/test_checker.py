@@ -195,10 +195,26 @@ def test_checker_passes_the_smaller_sentence_limit():
     assert limits == [config.CHECK_MAX_SENTENCES]
 
 
+def test_trace_records_reply_key_line_count_and_stage_timings():
+    store = _store()
+    _run("Hello\n" * (config.CHECK_MAX_LINES + 3), store, money_moved=True)
+    payload = store.read_trace("c1").payload
+    assert payload["verdict"]["reply_key"] == "reply_money_moved"
+    assert payload["lines"] == config.CHECK_MAX_LINES + 3
+    assert set(payload["stage_ms"]) == {"tag", "candidates", "counts", "align"}
+
+
+def test_degraded_check_still_gives_the_golden_hour_steps(monkeypatch):
+    store = _store()
+    monkeypatch.setattr(store, "list_families", lambda: 1 / 0)
+    assert _run(ARREST, store, money_moved=True) == replies.text("reply_money_moved", "en")
+    assert store.read_trace("c1").payload["verdict"]["reply_key"] == "reply_money_moved"
+
+
 def _assert_degraded(trace, reason: str) -> None:
     assert trace.payload == {
         "schema_version": 1,
-        "verdict": {"state": "no_match", "evidence_obs": []},
+        "verdict": {"state": "no_match", "evidence_obs": [], "reply_key": "reply_no_match"},
         "degraded": True,
         "reason": reason,
         "checked_at": NOW,

@@ -5,6 +5,7 @@ Encoder: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (Apache-2.0
 pinned to the revision below. Confirmed on its Hugging Face API on 2026-12-24.
 """
 
+import logging
 import random
 from collections.abc import Sequence
 from functools import lru_cache
@@ -20,6 +21,8 @@ from core.taxonomy import MOVES
 from core.types import Move
 from tagger.normalise import normalise
 from tagger.split import MAX_EXTRA_SENTENCES, segments
+
+_LOG: Final = logging.getLogger(__name__)
 
 ENCODER_NAME: Final = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 ENCODER_REVISION: Final = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
@@ -178,7 +181,9 @@ def get_tagger() -> MoveTagger:
     """The process-wide tagger; encoder and head are loaded on first use."""
     if not HEAD_PATH.exists():
         raise FileNotFoundError(f"{HEAD_PATH} not found; run: python -m tagger.train")
-    return MoveTagger.load(HEAD_PATH, SentenceEncoder())
+    tagger = MoveTagger.load(HEAD_PATH, SentenceEncoder())
+    _LOG.info("model loaded: %s@%s", ENCODER_NAME, ENCODER_REVISION)  # once per process
+    return tagger
 
 
 def tag(text: str) -> dict[Move, float]:

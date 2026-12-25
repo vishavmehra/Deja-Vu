@@ -48,3 +48,12 @@ def test_every_phrase_and_line_is_listed():
     lines = (line for by_lang in REPLIES.values() for ls in by_lang.values() for line in ls)
     assert all(line in ALL_SENTENCES for line in lines)
     assert not any("safe" in s.lower() for s in ALL_SENTENCES)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+@pytest.mark.parametrize("key", REPLIES)
+def test_every_key_and_language_renders_cleanly(key, lang):
+    out = text(key, lang, NEXT)
+    assert out.strip()
+    assert not any(bad in out.lower() for bad in ("http", "www", "{", "}"))
+    assert len(out.splitlines()[0].split()) < 12

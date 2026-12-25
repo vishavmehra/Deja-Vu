@@ -35,13 +35,16 @@ from tools import (
     seed_lines_extra_hl,
     seed_lines_hi,
     seed_lines_hl,
+    seed_lines_more_en,
+    seed_lines_more_hi,
+    seed_lines_more_hl,
     seed_lines_near_en,
     seed_lines_near_hi,
     seed_lines_near_hl,
 )
 
 _REPO = Path(__file__).resolve().parents[1]
-SEED_SET = "dv-seed-templates-v3"
+SEED_SET = "dv-seed-templates-v4"
 PROVENANCE = "synthetic, self-authored"
 
 SPLITS = ("train", "calib", "eval")
@@ -51,6 +54,8 @@ SOURCES: dict[str, tuple[ModuleType, ModuleType, ModuleType]] = {
     "hi": (seed_lines_hi, seed_lines_extra_hi, seed_lines_eval_hi),
     "hi-Latn": (seed_lines_hl, seed_lines_extra_hl, seed_lines_eval_hl),
 }
+# Wider phrasing of every move, for training and calibration only.
+WIDER = {"en": seed_lines_more_en, "hi": seed_lines_more_hi, "hi-Latn": seed_lines_more_hl}
 # Per split: renderings of each move template, and multi-move messages per language.
 _VARIANTS = {"train": 2, "calib": 2, "eval": 1}
 _COMBOS = {"train": 60, "calib": 20, "eval": 10}
@@ -78,7 +83,7 @@ def templates(lang: str, move: str | None, split: str) -> list[str]:
         return _lines(extra.NONE.split("\n--\n")[SPLITS.index(split)])
     if split == "eval":
         return _lines(held_out.MOVES[move])
-    blocks = [base.MOVES[move], extra.MORE.get(move, "\n--\n")]
+    blocks = [base.MOVES[move], extra.MORE.get(move, "\n--\n"), WIDER[lang].MORE[move]]
     return [line for block in blocks for line in _lines(block.split("\n--\n")[SPLITS.index(split)])]
 
 

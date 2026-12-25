@@ -1,6 +1,6 @@
 """Benchmark entry point: `python -m bench.run [--quick] --seed N | --seeds 7 8 9`.
 
-`--aggregate` only averages the rows saved by earlier single-seed runs.
+`--aggregate` only reports and averages the rows saved by earlier single-seed runs.
 Each condition and seed needs its own empty store (docs/evaluation.md section 9). On live Meko that
 means one simulated condition per invocation, with the datapack changed between them.
 """
@@ -8,9 +8,11 @@ means one simulated condition per invocation, with the datapack changed between 
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,12 +21,20 @@ from typing import Any
 from adapters.llm.base import LLM, get_llm
 from adapters.meko.store import LiveStore, Store, get_store
 from agents.checker import GENUINE_CLASS
-from bench import evalset, report, seeds
+from bench import evalset, report, seeds, transcripts
 from bench.baseline_rows import baseline_rows
 from bench.counting import CountingStore
-from bench.dryrun import LABEL, is_dry_run, refusal, require_test_store
-from bench.experiments import CONDITIONS, evaluate_condition, paired_difference
+from bench.dryrun import (
+    LABEL,
+    is_dry_run,
+    refusal,
+    refuse_sample_scripts,
+    require_test_store,
+)
+from bench.experiments import CONDITIONS, coverage_groups, evaluate_condition, make_row
+from bench.goldcheck import gold_rows
 from bench.latency import latency_rows
+from bench.manifest import log_test_run, prompt_versions, write_manifest
 from bench.metrics import Row
 from bench.outsider import evaluate_outsider
 from bench.realeval import evaluate_real
@@ -37,6 +47,8 @@ from tools import seed_gold, seed_negatives
 
 OUT_DIR = Path(__file__).resolve().parents[1] / "scratch" / "bench_out"
 AGENT_ID = "bench"
+# The runner's own default, so that bench/ never names the hidden folder (checklist D-13).
+SCRIPTS_DEFAULT = inspect.signature(run_rounds).parameters["scripts_dir"].default
 QUICK_SESSIONS, QUICK_DECOYS = 20, 5
 EVAL_PER_FAMILY, QUICK_EVAL_PER_FAMILY = 40, 10
 EXTRA = ("real", "outsider", "latency")
@@ -58,11 +70,12 @@ def _budget(quick: bool, max_sessions: int | None, n_seeds: int = 1) -> tuple[in
 def run_benchmark(
     store_factory: Callable[[str], Store], *, seed: int, quick: bool = False,
     conditions: Sequence[str] | None = None, max_sessions: int | None = None,
-    llm: LLM | None = None, tagger: Any = None, scripts_dir: str | Path = "sim/scripts",
+    llm: LLM | None = None, tagger: Any = None, scripts_dir: str | Path = SCRIPTS_DEFAULT,
     gold_dir: str | Path = seed_gold.DEFAULT_DATA, out_dir: Path = OUT_DIR,
     run_id: str | None = None, n_seeds: int = 1,
     negatives_path: str | Path = seed_negatives._DEFAULT_PATH,
-    outsider_root: str | Path | None = None, **runner_options: Any,
+    outsider_root: str | Path | None = None, why: str = "benchmark run",
+    **runner_options: Any,
 ) -> list[Row]:  # fmt: skip
     """Run the conditions, write rows to each condition's store, and return them.
 
@@ -77,7 +90,7 @@ def run_benchmark(
             max_sessions=max_sessions, llm=llm, tagger=tagger, scripts_dir=scripts_dir,
             gold_dir=gold_dir, out_dir=Path(scratch) if dry else out_dir, run_id=run_id,
             n_seeds=n_seeds, negatives_path=negatives_path, outsider_root=outsider_root,
-            dry=dry, **runner_options,
+            dry=dry, why=why, **runner_options,
         )  # fmt: skip
 
 
@@ -95,17 +108,27 @@ def _run(
     conditions: Sequence[str] | None, max_sessions: int | None, llm: LLM | None, tagger: Any,
     scripts_dir: str | Path, gold_dir: str | Path, out_dir: Path, run_id: str | None,
     n_seeds: int, negatives_path: str | Path, outsider_root: str | Path | None, dry: bool,
-    **runner_options: Any,
+    why: str, **runner_options: Any,
 ) -> list[Row]:  # fmt: skip
     conditions = list(conditions or (("shared_on",) if quick else ALL))
     simulated = [c for c in conditions if c in CONDITIONS]
     mode = f"{'quick' if quick else 'full'}-{'offline' if llm is None else llm.provider}"
     run_id = run_id or f"bench-s{seed}-{mode}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
     decoys, rounds = _budget(quick, max_sessions, n_seeds)
+    start = time.perf_counter()
     tagger = tagger or get_tagger()
+    tagger.tag_many(["warm-up"])
+    load_ms = (time.perf_counter() - start) * 1000
+    write_manifest(
+        out_dir, run_id, gold_dir, seed=seed, conditions=conditions, decoys=decoys, rounds=rounds,
+        quick=quick, model=None if llm is None else f"{llm.provider}:{getattr(llm, 'model', '')}",
+        dry_run=dry, tagger_meta=getattr(tagger, "meta", None),
+    )  # fmt: skip
+    meter = None if llm is None else lambda: llm.input_tokens + llm.output_tokens
 
     needs_items = bool(simulated) or "latency" in conditions
     scripts = load_scripts(scripts_dir) if needs_items else []
+    refuse_sample_scripts(scripts)
     wanted = (FAM_DIGITAL_ARREST,) if quick else FAMILIES
     families = [f for f in wanted if any(s.family_hint == f for s in scripts)]
     items, truth = [], set()
@@ -120,7 +143,7 @@ def _run(
     hits: dict[str, dict] = {}
     on_store: CountingStore | None = None
     for condition in simulated:
-        store = CountingStore(store_factory(condition))
+        store = CountingStore(store_factory(condition), meter)
         if store.list_conversations() or store.list_assignments():
             raise RuntimeError(
                 f"{condition}: the store is not empty; give each condition and seed its own "
@@ -129,28 +152,36 @@ def _run(
         _ensure_genuine_model(store, tagger, negatives_path)
         sharing, strategy = CONDITIONS[condition]
         print(f"condition={condition} rounds={rounds} decoys={decoys} llm={mode}", flush=True)
-        run_rounds(
-            store, rounds=rounds, seed=seed, decoys=decoys, families=families,
-            sharing_enabled=sharing, strategy=strategy, llm=llm, scripts_dir=scripts_dir,
-            tagger=tagger, run_tag=condition, **runner_options,
-        )  # fmt: skip
-        mine, by_round = evaluate_condition(
-            store, condition, run_id=run_id, seed=seed, rounds=rounds, items=items, truth=truth
-        )
+        with store.purpose("learn"):
+            summaries = run_rounds(
+                store, rounds=rounds, seed=seed, decoys=decoys, families=families,
+                sharing_enabled=sharing, strategy=strategy, llm=llm, scripts_dir=scripts_dir,
+                tagger=tagger, run_tag=condition, **runner_options,
+            )  # fmt: skip
+        _stop_if_partial(condition, summaries)
+        store.close_round()
+        ids = {s.session_id for s in store.list_conversations()}
+        seeds.check_isolation(out_dir, condition, seed, ids)
+        transcripts.save(out_dir, condition, seed, rounds, store, items, truth)
+        with store.purpose("test"):  # measuring, not a person's check
+            mine, by_round = evaluate_condition(
+                store, condition, run_id=run_id, seed=seed, rounds=rounds, items=items,
+                truth=truth,
+            )  # fmt: skip
         hits[condition] = by_round.get(f"r{rounds:02d}", {})
         if condition == "shared_on":
             on_store = store
-            mine += baseline_rows(store, tagger, llm, items, run_id, seed)
-        seeds.save(out_dir, condition, seed, rounds * decoys, mine, by_round)
+            mine += baseline_rows(store, tagger, llm, items, run_id, seed, hits[condition],
+                                  out_dir / "model_calls_simulated.jsonl")  # fmt: skip
+        seeds.save(out_dir, condition, seed, rounds * decoys, mine, by_round, sorted(ids),
+                   coverage_groups(store, condition), prompt_versions())  # fmt: skip
         _record(store, mine, dry)
         rows += mine
         print(f"{condition}: {store.summary()}")
 
-    # The other side of the ablation may come from an earlier invocation on another datapack.
-    pair = [hits.get(c) or seeds.final_hits(out_dir, c, seed, rounds * decoys)
-            for c in ("shared_on", "shared_off")]  # fmt: skip
-    if all(pair) and {"shared_on", "shared_off"} & set(simulated):
-        diff = paired_difference(pair[0], pair[1], run_id, seed)
+    # The other side of a comparison may come from an earlier invocation on another datapack.
+    if simulated:
+        diff = seeds.differences(out_dir, seed, run_id, rounds * decoys)
         _record(store, diff, dry)
         rows += diff
 
@@ -161,18 +192,40 @@ def _run(
         other = other or CountingStore(store_factory(name))
         if name == "real":
             extra = evaluate_real(
-                other, tagger, run_id=run_id, seed=seed, gold_dir=gold_dir, llm=llm
+                other,
+                tagger,
+                run_id=run_id,
+                seed=seed,
+                gold_dir=gold_dir,
+                llm=llm,
+                log=out_dir / "model_calls_real.jsonl",
             )
+            extra += gold_rows(run_id, seed, gold_dir)
+            if extra:
+                runs = log_test_run(out_dir, run_id, gold_dir, why)
+                extra.append(make_row(run_id, seed, "gold;test split", "test_split_runs", runs,
+                                      runs, source="real"))  # fmt: skip
         elif name == "outsider":
             extra = evaluate_outsider(other, tagger, run_id=run_id, seed=seed, root=outsider_root)
         else:
-            extra = latency_rows(other, tagger, items, run_id=run_id, seed=seed)
+            extra = latency_rows(other, tagger, items, run_id=run_id, seed=seed, load_ms=load_ms)
         _record(other, extra, dry)
         rows += extra
         print(f"{name}: {other.summary()}")
 
     _emit(rows, out_dir, dry)
     return rows
+
+
+def _stop_if_partial(condition: str, summaries: Sequence[dict]) -> None:
+    """flow.md 12.1: a run with a skipped step stops; no figure comes from part of a run."""
+    skipped = [f"round {i}: {', '.join(s['skipped'])}" for i, s in enumerate(summaries)
+               if s.get("skipped")]  # fmt: skip
+    if skipped:
+        raise RuntimeError(
+            f"benchmark stopped, {condition} did not finish cleanly ({'; '.join(skipped)}); "
+            "no figure is reported for it"
+        )
 
 
 def _emit(rows: Sequence[Row], out_dir: Path, dry: bool = False) -> None:
@@ -250,6 +303,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--aggregate", action="store_true", help="only average saved runs")
     parser.add_argument("--conditions", nargs="+", choices=ALL)
     parser.add_argument("--max-sessions", type=int, help="cap on the total session budget")
+    parser.add_argument("--why", default="benchmark run", help="noted in the test-run log")
     language = parser.add_mutually_exclusive_group()
     language.add_argument(
         "--offline", action="store_true", help="no language model: dry run, test fake store only"
@@ -261,12 +315,14 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     seed_list = args.seeds or [args.seed]
     quick_default = ["shared_on"]
-    conditions = args.conditions or (
-        quick_default if args.quick else [*CONDITIONS, "real", "outsider"]
-    )
+    conditions = args.conditions or (quick_default if args.quick else list(ALL))
     simulated = [c for c in conditions if c in CONDITIONS]
     if args.aggregate:
-        _emit(seeds.aggregate(OUT_DIR, simulated, seed_list, "bench-mean"), OUT_DIR)
+        per_seed = seeds.saved_rows(OUT_DIR, simulated, seed_list)
+        for seed in seed_list:
+            per_seed += seeds.differences(OUT_DIR, seed, "bench-mean")
+        mean = seeds.aggregate(OUT_DIR, simulated, seed_list, "bench-mean")
+        _emit([*per_seed, *mean], OUT_DIR)
         return
     live = os.environ.get("DV_ENV") != "test"
     if live and len(simulated) * len(seed_list) > 1:
@@ -288,6 +344,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         conditions=conditions,
         max_sessions=args.max_sessions,
         llm=llm,
+        why=args.why,
     )
 
 

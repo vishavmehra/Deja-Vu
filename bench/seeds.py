@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from bench.experiments import make_row, paired_difference
+from bench.experiments import make_row, missing_mass_difference, paired_difference
 from bench.metrics import MEAN_SEED, Row, bootstrap
 
 
@@ -23,13 +23,20 @@ def _path(out_dir: Path, condition: str, seed: int, sessions: int | str) -> Path
 
 def save(
     out_dir: Path, condition: str, seed: int, sessions: int,
-    rows: Sequence[Row], by_round: dict,
+    rows: Sequence[Row], by_round: dict, session_ids: Sequence[str] = (),
+    groups: list | None = None, prompts: Sequence[str] = (),
 ) -> None:  # fmt: skip
     """Rows of one condition and seed (baselines included), and its hits by round."""
     if any(r.source != "simulated" for r in rows):
         raise ValueError("only simulated rows are saved for averaging")
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = {"rows": [asdict(r) for r in rows], "hits": by_round}
+    data = {
+        "rows": [asdict(r) for r in rows],
+        "hits": by_round,
+        "session_ids": list(session_ids),
+        "groups": groups or [],
+        "prompts": list(prompts),
+    }
     _path(out_dir, condition, seed, sessions).write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -40,9 +47,36 @@ def _load(out_dir: Path, condition: str, seed: int, sessions: int | str = "*") -
     return json.loads(found[0].read_text(encoding="utf-8")) if found else None
 
 
-def final_hits(out_dir: Path, condition: str, seed: int, sessions: int) -> dict | None:
-    data = _load(out_dir, condition, seed, sessions)
-    return data["hits"][max(data["hits"])] if data and data["hits"] else None
+def check_isolation(out_dir: Path, condition: str, seed: int, session_ids: set[str]) -> None:
+    """No conversation of another saved condition may sit in this store (evaluation.md 9)."""
+    for path in out_dir.glob(f"seed_*_s{seed}_n*.json"):
+        if path.name.startswith(f"seed_{condition}_s"):
+            continue
+        saved = json.loads(path.read_text(encoding="utf-8")).get("session_ids", [])
+        if session_ids & set(saved):
+            raise RuntimeError(f"{condition}: the store holds sessions of another condition")
+
+
+def saved_rows(out_dir: Path, conditions: Sequence[str], seed_list: Sequence[int]) -> list[Row]:
+    """The per-seed rows as they were saved, so that every seed is reported."""
+    runs = [_load(out_dir, c, s) for c in conditions for s in seed_list]
+    return [Row(**r) for run in runs if run for r in run["rows"]]
+
+
+def differences(out_dir: Path, seed: int, run_id: str, sessions: int | str = "*") -> list[Row]:
+    """shared_on minus each other condition, from the saved files of one seed."""
+    on = _load(out_dir, "shared_on", seed, sessions)
+    rows: list[Row] = []
+    for other in ("shared_off", "uniform"):
+        second = _load(out_dir, other, seed, sessions)
+        if not (on and second and on["hits"] and second["hits"]):
+            continue
+        name = f"shared_on-minus-{other}"
+        rows += paired_difference(
+            on["hits"][max(on["hits"])], second["hits"][max(second["hits"])], run_id, seed, name
+        )
+        rows += missing_mass_difference(on["groups"], second["groups"], run_id, seed, name)
+    return rows
 
 
 def aggregate(
@@ -57,6 +91,8 @@ def aggregate(
         if not all(runs):
             print(f"{condition}: not averaged, a seed is missing")
             continue
+        # prompts.md 9.2: runs with different prompt versions are not compared silently.
+        differ = len({tuple(run.get("prompts", [])) for run in runs}) > 1
         series: dict[tuple[str, str], list[dict]] = {}
         for run in runs:
             for r in run["rows"]:
@@ -78,12 +114,16 @@ def aggregate(
                 values = [r["value"] for r in group]
                 value, low, high = sum(values) / len(values), min(values), max(values)
                 how = "range across seeds"
+            if differ:
+                how += "; prompt versions differ between seeds"
             label = f"{name};mean of seeds {listed}; {how}"
             rows.append(make_row(run_id, MEAN_SEED, label, metric, value, n, low, high))
         merged: dict = {}
         for run in runs:
             merged |= run["hits"][max(run["hits"])]
         finals[condition] = merged
-    if {"shared_on", "shared_off"} <= set(finals):
-        rows += paired_difference(finals["shared_on"], finals["shared_off"], run_id, MEAN_SEED)
+    for other in ("shared_off", "uniform"):
+        if {"shared_on", other} <= set(finals):
+            name = f"shared_on-minus-{other}"
+            rows += paired_difference(finals["shared_on"], finals[other], run_id, MEAN_SEED, name)
     return rows

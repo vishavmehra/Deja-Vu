@@ -52,6 +52,22 @@ def test_versions_follow_shared_memory():
     assert playbook["next_moves"]["mv_isolate"][0][0] == "mv_payment"
     assert (playbook["sessions"], playbook["decoys"], playbook["source"]) == (1, 1, "simulated")
 
+    assert playbook["title"] == f"{FAMILY}: script seen so far"
+    first, last = playbook["stages"]
+    assert (first["move"], first["obs_ids"]) == ("mv_isolate", ["o1:shared"])
+    assert first["branches"] == [
+        {
+            "to": "mv_payment",
+            "response_class": "rc_comply",
+            "shared_count": 1,
+            "unconfirmed": True,
+            "obs_ids": ["o1:shared"],
+        }
+    ]
+    assert (last["move"], last["branches"]) == ("mv_payment", [])
+    assert {"move": "mv_isolate", "response_class": "rc_refuse"} in playbook["unexplored"]
+    assert {"move": "mv_isolate", "response_class": "rc_comply"} not in playbook["unexplored"]
+
     trace = store.read_trace(f"librarian:{FAMILY}:v1").payload
     assert (trace["obs_ids"], trace["decoy_ids"]) == (["o1:shared"], ["decoy_01"])
     assert trace["artifact_hash"] == store.list_graph_versions(FAMILY)[0].artifact_hash
@@ -63,3 +79,15 @@ def test_versions_follow_shared_memory():
     assert librarian.run(store, now=NOW) == {FAMILY: 2}
     version, playbook = latest(store)
     assert (version, playbook["sessions"], playbook["decoys"]) == (2, 2, 2)
+
+
+def test_playbook_holds_no_raw_entity_value_or_chat_text():
+    store = FakeStore()
+    learn(store, "o1", "decoy_01", "mv_isolate", "mv_payment")
+    payload = {"value": "payhere@dvtest"}
+    store.add_private(
+        Observation(1, "e1", FAMILY, "entity", payload, "decoy_01", "s-o1", "private"), "decoy_01"
+    )
+    store.promote(["e1"], "verifier")
+    librarian.run(store, now=NOW)
+    assert "payhere" not in json.dumps(latest(store)[1])

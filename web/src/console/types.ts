@@ -44,6 +44,18 @@ export type Trace = {
   rule?: unknown;
   missing_obs?: string[];
   decoys?: string[];
+  moves_found?: Move[];
+  learned_by?: { decoy_id: string; session_id: string; source: Source | null }[];
+  // raw fragment score per model, console only
+  scam_scores?: Record<string, number>;
+  genuine_scores?: Record<string, number>;
+  // The stored trace payload: top level on a raw checker trace, under `trace` when explained.
+  moves?: Move[][]; // moves per line
+  lines?: number;
+  stage_ms?: Record<string, number>;
+  reason?: string; // verifier decisions
+  session_ids?: string[];
+  trace?: Pick<Trace, "moves" | "lines" | "stage_ms" | "reason" | "session_ids">;
   // raw checker trace
   gate_match?: number;
   gate_near?: number;
@@ -59,7 +71,8 @@ export type Family = {
   schema_version: number;
   sessions: number;
   missing_mass: number | null; // 0..1, null until a benchmark has measured it
-  missing_mass_scope: string;
+  missing_mass_scope: "family" | "all_families" | null; // null when unmeasured
+  missing_mass_source: Source | null;
 };
 
 export type Edge = {

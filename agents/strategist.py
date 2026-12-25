@@ -1,18 +1,25 @@
 """Coverage-guided assignment (technical-doc section 5.6, design-doc section 7).
 
-Reads edge counts from the store, asks ``core.coverage`` which (move, response class)
-arm each decoy should try next, and writes one ``Assignment`` per decoy.
+Reads Meko's learning gaps and the edge counts from the store, asks ``core.coverage``
+which (move, response class) arm each decoy should try next, and writes one
+``Assignment`` per decoy.
 
-The store exposes no gap output, so gaps come from the edge table (section 7.3 fallback).
+Section 7.3: a move named in a family's learning report has its arms put back at the
+prior, so what the edge table says about them no longer counts against them. With no
+report, no move named in it, or a ``MekoError``, the edge table alone is used. Every
+allowed arm stays eligible either way, so every propensity is above zero (D-21).
 """
 
 from __future__ import annotations
 
+import json
 import random
+import re
 from typing import Any, Literal
 
-from adapters.meko.store import Store
+from adapters.meko.store import MekoError, Store
 from core import config, coverage
+from core.taxonomy import MOVES
 from core.types import SCHEMA_VERSION, Assignment, ResponseClass, to_dict
 
 AGENT_ID = "strategist"
@@ -37,6 +44,23 @@ def _arm_table(store: Store, family: str) -> dict[coverage.Arm, tuple[float, flo
         arm: (config.THOMPSON_ALPHA0 + distinct, config.THOMPSON_BETA0 + total - distinct)
         for arm, (distinct, total) in seen.items()
     }
+
+
+def _gap_moves(store: Store, family: str) -> dict[str, str]:
+    """Moves named in Meko's learning report for the family -> the datapack that said so."""
+    try:
+        reports = store.learning_gaps(family)
+    except MekoError:  # not the owner, free plan, or Meko down: edge table only
+        return {}
+    named: dict[str, str] = {}
+    for gap in reports:
+        # VERIFY IN MEKO: the report's keys are unconfirmed, so only exact move ids are
+        # looked for anywhere in it (the checker searches by move names).
+        text = json.dumps(gap.report, ensure_ascii=False)
+        for move in MOVES:
+            if re.search(rf"\b{move}\b", text):
+                named.setdefault(move, gap.datapack)
+    return named
 
 
 def _allowed_arms(previous: ResponseClass | None) -> list[coverage.Arm]:
@@ -77,6 +101,12 @@ def run(
         a.decoy_id: a.response_class for a in stored.values() if a.assign_id not in this_round
     }
     tables = {family: _arm_table(store, family) for family in families}
+    # The uniform baseline is not gap-driven, so it asks Meko nothing.
+    named = {f: _gap_moves(store, f) if mode == "thompson" else {} for f in families}
+    sampled = {
+        family: {arm: ab for arm, ab in table.items() if arm[0] not in named[family]}
+        for family, table in tables.items()
+    }
 
     rows: list[Assignment] = []
     written = 0
@@ -85,7 +115,7 @@ def run(
         allowed = _allowed_arms(previous.get(decoy))
         # Every decoy is drawn, stored or not, so a half-finished round resumes identically.
         if mode == "thompson":
-            move, rc, propensity = coverage.choose_assignment(tables[family], rng, allowed)
+            move, rc, propensity = coverage.choose_assignment(sampled[family], rng, allowed)
         else:
             move, rc, propensity = coverage.choose_uniform(rng, allowed)
         assign_id = ids[decoy]
@@ -93,6 +123,10 @@ def run(
         if row is None:
             gaps = {g.arm: g.reason for g in coverage.gap_list(tables[family], allowed)}
             why = "gap" if mode == "thompson" else "uniform baseline, not gap-driven; arm history"
+            quote = gaps[move, rc]
+            if move in named[family]:
+                pack = named[family][move]
+                quote = f"Meko learning report ({pack}) names {move}; {quote}"
             row = Assignment(
                 schema_version=SCHEMA_VERSION,
                 assign_id=assign_id,
@@ -101,7 +135,7 @@ def run(
                 move=move,
                 response_class=rc,
                 propensity=propensity,
-                reason=f"{family} {why}: {gaps[move, rc]}",
+                reason=f"{family} {why}: {quote}",
             )
             store.create_assignment(row, AGENT_ID)
             written += 1

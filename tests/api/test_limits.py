@@ -50,7 +50,7 @@ def test_global_cap_answers_without_touching_the_store(env: pytest.MonkeyPatch, 
             _assert_not_degraded(client, response)
 
         calls: list[str] = []
-        for method in ("list_families", "search", "write_trace", "flush"):
+        for method in ("refresh", "list_families", "search", "write_trace", "flush"):
             env.setattr(client.app.state.store, method, lambda *a, _m=method: calls.append(_m))
         response = client.post("/check", json={"text": "hi", "lang": "hi"})
     assert response.status_code == 429
@@ -133,3 +133,10 @@ def test_oldest_client_is_evicted_not_everyone(env: pytest.MonkeyPatch) -> None:
         hits.update({"old": api.deps.deque(), "busy": api.deps.deque([1.0])})
         _assert_not_degraded(client, client.post("/check", json={"text": "hi"}))
     assert list(hits) == ["busy", "testclient"]
+
+
+def test_default_caps_come_from_config(env: pytest.MonkeyPatch) -> None:
+    env.setattr(api.deps.config, "DV_CHECK_PER_MINUTE", 3)
+    env.setattr(api.deps.config, "DV_CHECK_PER_DAY", 5)
+    cap = api.deps.GlobalCap()
+    assert (cap.per_minute, cap.per_day) == (3, 5)

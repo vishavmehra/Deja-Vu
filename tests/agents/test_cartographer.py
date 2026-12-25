@@ -118,6 +118,18 @@ def test_repeated_transition_gives_one_note_each_time():
     assert len(set(ids)) == 2 and not any(":" in i for i in ids)
 
 
+def test_each_turn_is_tagged_with_its_own_sentence_budget():
+    batches = []
+
+    class Recording(FakeTagger):
+        def tag_many(self, texts):
+            batches.append(len(texts))
+            return super().tag_many(texts)
+
+    cartographer.run(seeded(), tagger=Recording(), now=NOW)
+    assert batches == [1] * 8  # the eight scammer turns, never the target's
+
+
 def test_second_run_adds_nothing():
     store = seeded()
     run(store)

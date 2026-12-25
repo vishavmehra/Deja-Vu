@@ -1,7 +1,8 @@
-"""Write the reply the check form shows when it cannot get one from the API.
+"""Write the fixed sentences the check form shows without an answer from the API.
 
-It is the checker's degraded reply, built by the same call, so no sentence is typed into
-web/. Run: python -m tools.export_fallback_reply
+FALLBACK_REPLY is the checker's degraded reply, built by the same call; REPLY_ACK is shown
+while a check is running (docs/flow.md section 9). No sentence is typed into web/.
+Run: python -m tools.export_fallback_reply
 """
 
 from __future__ import annotations
@@ -24,11 +25,14 @@ def render() -> str:
         }
         for lang in LANGS
     }
+    ack = {lang: replies.text("reply_ack", lang) for lang in LANGS}
     body = json.dumps(table, ensure_ascii=False, indent=2)
+    ack_body = json.dumps(ack, ensure_ascii=False, indent=2)
     return (
         "// generated from core/replies.py, do not edit\n"
         "// Regenerate: python -m tools.export_fallback_reply\n"
         f"export const FALLBACK_REPLY = {body} as const;\n"
+        f"export const REPLY_ACK = {ack_body} as const;\n"
     )
 
 

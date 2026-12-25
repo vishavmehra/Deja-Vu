@@ -5,7 +5,9 @@ import pytest
 
 from core.types import (
     SCHEMA_VERSION,
+    Assignment,
     Entity,
+    Observation,
     Session,
     Turn,
     Verdict,
@@ -49,3 +51,8 @@ def test_newer_schema_version_is_refused():
 def test_no_raw_text_on_verdict_and_no_score_on_entity():
     assert "text" not in {f.name for f in fields(Verdict)}
     assert not {"score", "risk", "verdict"} & {f.name for f in fields(Entity)}
+
+
+@pytest.mark.parametrize("record", [Session, Observation, Entity, Assignment, Verdict])
+def test_every_stored_record_carries_schema_version(record):
+    assert fields(record)[0].name == "schema_version"

@@ -1,0 +1,268 @@
+{
+ "edge": [
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_authority",
+   "to_move": "mv_accusation",
+   "response_class": "rc_comply",
+   "count": 2,
+   "shared_count": 2,
+   "weighted_count": 6.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_authority",
+   "to_move": "mv_accusation",
+   "response_class": "rc_refuse",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 10.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_authority",
+   "to_move": "mv_accusation",
+   "response_class": "rc_verify",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 5.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_authority",
+   "to_move": "mv_threat",
+   "response_class": "rc_family",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 20.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_authority",
+   "to_move": "mv_proof_prop",
+   "response_class": "rc_question",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_accusation",
+   "to_move": "mv_threat",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_accusation",
+   "to_move": "mv_threat",
+   "response_class": "rc_refuse",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 10.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_accusation",
+   "to_move": "mv_isolate",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 4.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_accusation",
+   "to_move": "mv_block_verify",
+   "response_class": "rc_verify",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 5.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_threat",
+   "to_move": "mv_threat",
+   "response_class": "rc_refuse",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 10.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_threat",
+   "to_move": "mv_isolate",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_threat",
+   "to_move": "mv_isolate",
+   "response_class": "rc_refuse",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 10.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_threat",
+   "to_move": "mv_block_verify",
+   "response_class": "rc_question",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_threat",
+   "to_move": "mv_block_verify",
+   "response_class": "rc_family",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 20.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_isolate",
+   "to_move": "mv_threat",
+   "response_class": "rc_verify",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 5.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_isolate",
+   "to_move": "mv_handoff",
+   "response_class": "rc_comply",
+   "count": 2,
+   "shared_count": 2,
+   "weighted_count": 6.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_proof_prop",
+   "to_move": "mv_threat",
+   "response_class": "rc_question",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_proof_prop",
+   "to_move": "mv_payment",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 4.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_block_verify",
+   "to_move": "mv_isolate",
+   "response_class": "rc_verify",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 5.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_block_verify",
+   "to_move": "mv_isolate",
+   "response_class": "rc_family",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 20.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_handoff",
+   "to_move": "mv_proof_prop",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 4.0
+  },
+  {
+   "family_id": "fam_digital_arrest",
+   "from_move": "mv_handoff",
+   "to_move": "mv_payment",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_investment",
+   "from_move": "mv_urgency",
+   "to_move": "mv_payment",
+   "response_class": "rc_stall",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 8.0
+  },
+  {
+   "family_id": "fam_investment",
+   "from_move": "mv_reward",
+   "to_move": "mv_urgency",
+   "response_class": "rc_stall",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 8.0
+  },
+  {
+   "family_id": "fam_investment",
+   "from_move": "mv_reward",
+   "to_move": "mv_install",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_investment",
+   "from_move": "mv_rapport",
+   "to_move": "mv_reward",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  },
+  {
+   "family_id": "fam_investment",
+   "from_move": "mv_rapport",
+   "to_move": "mv_reward",
+   "response_class": "rc_stall",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 8.0
+  },
+  {
+   "family_id": "fam_investment",
+   "from_move": "mv_install",
+   "to_move": "mv_payment",
+   "response_class": "rc_comply",
+   "count": 1,
+   "shared_count": 1,
+   "weighted_count": 2.0
+  }
+ ],
+ "start": [
+  {
+   "family_id": "fam_digital_arrest",
+   "move": "mv_authority",
+   "count": 6
+  },
+  {
+   "family_id": "fam_investment",
+   "move": "mv_rapport",
+   "count": 2
+  }
+ ]
+}

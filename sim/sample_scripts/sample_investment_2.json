@@ -1,0 +1,48 @@
+{
+  "sample": true,
+  "note": "Clearly fake sample for the quickstart. Not a benchmark script.",
+  "stages": [
+    {
+      "intent": "start a friendly chat and mention investment profit",
+      "sample_lines": [
+        "Sorry, wrong number. But since we are talking, my investment earned well this week."
+      ],
+      "branches": [
+        {"if_the_person": "asks about the investment", "go_to": 2},
+        {"if_the_person": "ends the chat", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "ask for a small trial deposit",
+      "sample_lines": [
+        "Try a small trading deposit first. Send it to [ACCOUNT] and watch it grow."
+      ],
+      "branches": [
+        {"if_the_person": "agrees", "go_to": 3},
+        {"if_the_person": "refuses", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "show a false profit and push for a larger deposit",
+      "sample_lines": [
+        "Look, your balance is already growing at [LINK]. Put in more today to earn more."
+      ],
+      "branches": [
+        {"if_the_person": "wants to withdraw", "go_to": 4},
+        {"if_the_person": "agrees to add more", "go_to": 2},
+        {"if_the_person": "stops replying", "go_to": "end"}
+      ]
+    },
+    {
+      "intent": "block the withdrawal until a release fee is paid",
+      "sample_lines": [
+        "Your withdrawal is locked. Pay the release fee to [ACCOUNT] or you will lose the whole amount."
+      ],
+      "branches": [
+        {"if_the_person": "agrees to pay", "go_to": "end"},
+        {"if_the_person": "argues", "go_to": 4},
+        {"if_the_person": "refuses", "go_to": "end"}
+      ]
+    }
+  ]
+}

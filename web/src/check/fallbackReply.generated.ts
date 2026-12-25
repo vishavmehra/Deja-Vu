@@ -14,3 +14,8 @@ export const FALLBACK_REPLY = {
     "moneyMoved": "अभी 1930 पर फ़ोन करें।\nफिर अपने बैंक से भुगतान रोकने को कहें। फिर साइबर अपराध की शिकायत दर्ज करें। सारे संदेश और रसीदें संभाल कर रखें।\nCall 1930 now."
   }
 } as const;
+export const REPLY_ACK = {
+  "en": "Received. Checking.",
+  "hi": "मिल गया। जांच रहे हैं।",
+  "hi-Latn": "मिल गया। जांच रहे हैं।\nReceived. Checking."
+} as const;

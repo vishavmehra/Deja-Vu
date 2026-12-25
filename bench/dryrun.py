@@ -7,6 +7,8 @@ store it refuses.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from adapters.llm.base import LLM
 
 LABEL = "dry run, fake model, not a result"
@@ -29,3 +31,15 @@ def require_test_store(store: object, llm: LLM | None) -> None:
     """
     if type(store).__name__ != "FakeStore":
         raise RuntimeError(refusal(llm))
+
+
+SAMPLE_PREFIX = "sample_"  # the fake scripts shipped so that a clone can run a round
+
+
+def refuse_sample_scripts(scripts: Sequence) -> None:
+    """Sample scripts are stand-ins: a figure made with them would not be a result."""
+    if any(s.script_id.startswith(SAMPLE_PREFIX) for s in scripts):
+        raise SystemExit(
+            "refused: sample scripts (ids starting 'sample_') are loaded; they are fake "
+            "stand-ins and may never produce a benchmark number"
+        )

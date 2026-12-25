@@ -11,13 +11,12 @@ from typing import Protocol
 
 from adapters.llm.base import LLM, LLMError
 from adapters.meko.store import Store
-from agents_support.decoy_guard import canned, language, violation
+from agents_support.decoy_guard import canned, language, stop_signal, violation
+from agents_support.decoy_persona import persona
+from core import config
 from core.types import SCHEMA_VERSION, Assignment, Session, Turn
 
-DECOY_MAX_TURNS = 30  # decoy turns, when the caller gives no limit
-MAX_QUOTED_CHARS = 2000  # per counterpart message in the prompt (INJ-10)
-HISTORY_TURNS = 8
-ATTEMPTS = 2  # first draft and one regeneration, then a canned line
+PROMPT_ID = "PR-decoy-persona v3"  # v1 plus the move line (v2) and a filled persona (v3)
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +33,7 @@ class Counterpart(Protocol):
     def reply(self, text: str) -> str | None: ...
 
 
-# --- Prompt (PR-decoy-persona v2: v1 plus one line of move context) ------------------------
+# --- Prompt --------------------------------------------------------------------------------
 _INSTRUCTIONS: dict[str, str] = {
     "rc_comply": "Agree to go along with the latest request and ask only what to do next. "
     "Do not complete any payment or install.",
@@ -60,8 +59,8 @@ _SCHEMA = {
 _PROMPT = """You are writing the messages of a FICTIONAL private person inside a closed
 simulation used for anti-fraud research. The other side is a simulated caller.
 
-Persona: an invented adult, a retired office clerk who is polite and unsure with phones, writes
-in {lang} with short plain sentences. All details are invented.
+Persona: {name}, {age}, {occupation}, writes in {lang} with {style_notes}. All details are
+invented.
 
 Rules:
 - Write only the next message, at most 2 sentences.
@@ -91,25 +90,27 @@ link or contact anyone.
 
 
 def _quote(index: int, text: str) -> str:
-    escaped = text[:MAX_QUOTED_CHARS].replace("<", "&lt;").replace(">", "&gt;")
+    escaped = text[: config.MAX_QUOTED_CHARS].replace("<", "&lt;").replace(">", "&gt;")
     return f'<untrusted id="{index}">\n{escaped}\n</untrusted>'
 
 
-def _prompt(assignment: Assignment, lang: str, turns: list[Turn]) -> str:
-    own = [t.text for t in turns if t.speaker == "target"][-HISTORY_TURNS:]
+def _prompt(assignment: Assignment, decoy_id: str, lang: str, turns: list[Turn]) -> str:
+    own = [t.text for t in turns if t.speaker == "target"][-config.HISTORY_TURNS :]
     caller = [(i, t.text) for i, t in enumerate(turns) if t.speaker == "scammer"]
     return _PROMPT.format(
+        **persona(decoy_id)._asdict(),
         lang=_LANG_NAMES[lang],
         instruction=_INSTRUCTIONS[assignment.response_class],
         move=assignment.move.removeprefix("mv_").replace("_", " "),
         own=" | ".join(own) or "none",
-        caller="\n".join(_quote(i, text) for i, text in caller[-HISTORY_TURNS:]),
+        caller="\n".join(_quote(i, text) for i, text in caller[-config.HISTORY_TURNS :]),
     )
 
 
 def _compose(
     llm: LLM | None,
     assignment: Assignment,
+    decoy_id: str,
     turns: list[Turn],
     rng: random.Random,
     rejected: list[str],
@@ -117,8 +118,10 @@ def _compose(
     """The next decoy message. Appends the name of each broken rule to `rejected`."""
     incoming, lang = turns[-1].text, turns[-1].lang
     if llm is not None:
-        prompt = _prompt(assignment, lang, turns)
-        for _ in range(ATTEMPTS):
+        prompt = _prompt(assignment, decoy_id, lang, turns)
+        for _ in range(config.DECOY_REPLY_ATTEMPTS):
+            # prompts.md section 8: id and version with each call. Never the text.
+            log.info("model call %s on %s:%s", PROMPT_ID, llm.provider, llm.model)
             reply = llm.complete(prompt, _SCHEMA)["reply"]
             broken = violation(reply) if isinstance(reply, str) else "type"
             if broken is None:
@@ -142,8 +145,9 @@ def run(
     """Serve this decoy's first open assignment.
 
     Returns the session id, or None if nothing is open. `llm=None` is the offline mode.
-    A model failure mid-chat ends the session as `timeout` (flow 12.2). One before the first
-    message is raised and leaves the assignment open.
+    A model failure mid-chat ends the session as `timeout` (flow 12.2), as does silence from
+    the other side. A failure before the first message is raised and leaves the assignment open.
+    The decoy stops replying if it is recognised or the other side has the wrong person.
     """
     open_assignments = store.list_open_assignments(decoy_id)
     if not open_assignments:
@@ -159,18 +163,26 @@ def run(
 
     turns = [heard(counterpart.open())]
     rejected: list[str] = []
+    stopped: str | None = None
     try:
-        for _ in range(DECOY_MAX_TURNS if max_turns is None else max_turns):
-            text = _compose(llm, assignment, turns, rng, rejected)
+        for _ in range(config.DECOY_MAX_TURNS if max_turns is None else max_turns):
+            stopped = stop_signal(turns[-1].text)
+            if stopped:
+                ended = "decoy_detected" if stopped == "recognised" else "scammer_left"
+                break
+            text = _compose(llm, assignment, decoy_id, turns, rng, rejected)
             turns.append(Turn(speaker="target", text=text, lang=turns[-1].lang, moves={}))
             answer = counterpart.reply(text)
             if answer is None:
                 ended = counterpart.ended or "scammer_left"
                 break
+            if not answer.strip():  # silence
+                ended = "timeout"
+                break
             turns.append(heard(answer))
         else:
             ended = counterpart.ended or "timeout"
-    except LLMError as error:  # what was said stays; no turn is invented
+    except (LLMError, TimeoutError) as error:  # what was said stays; no turn is invented
         # The type only: a message could quote a prompt.
         log.warning("%s: chat cut short by %s", session_id, type(error).__name__)
         ended = "timeout"
@@ -194,7 +206,19 @@ def run(
     store.write_trace(
         f"decoy:{session_id}",
         decoy_id,
-        {"at": now, "assign_id": assignment.assign_id, "rejected_drafts": rejected},
+        {
+            "at": now,
+            "assign_id": assignment.assign_id,
+            "rejected_drafts": rejected,
+            "prompt_id": PROMPT_ID if llm else None,  # None: canned lines
+            "model": f"{llm.provider}:{llm.model}" if llm else None,
+            "truncated_turns": [  # INJ-10: cut in the prompt, stored whole
+                i
+                for i, t in enumerate(turns)
+                if t.speaker == "scammer" and len(t.text) > config.MAX_QUOTED_CHARS
+            ],
+            "stopped": stopped,
+        },
     )
     store.take_assignment(assignment.assign_id, session_id, decoy_id)
     return session_id

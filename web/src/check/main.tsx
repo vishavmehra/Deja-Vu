@@ -3,11 +3,12 @@ import { createRoot } from "react-dom/client";
 import { USE_MOCK } from "../shared/env";
 import "../shared/base.css";
 import "./check.css";
+import { REPLY_ACK } from "./fallbackReply.generated";
 import { MAX_TEXT_CHARS, postCheck, type Lang } from "./postCheck";
 
 const COUNT_FROM = MAX_TEXT_CHARS * 0.9; // the counter appears from here
 
-type State = { kind: "idle" | "sending" } | { kind: "done"; reply: string };
+type State = { kind: "idle" } | { kind: "sending"; ack: string } | { kind: "done"; reply: string };
 
 function browserLang(): Lang {
   const tag = navigator.language.toLowerCase();
@@ -38,11 +39,13 @@ function Reply({ text }: { text: string }) {
 
 function Check() {
   const [text, setText] = useState("");
-  const [lang, setLang] = useState<Lang>(browserLang);
+  const [picked, setLang] = useState<Lang | null>(null);
   const [moneyMoved, setMoneyMoved] = useState(false);
   const [state, setState] = useState<State>({ kind: "idle" });
   const message = useRef<HTMLTextAreaElement>(null);
   const restarted = useRef(false);
+  // The reply follows the language of the forward unless the person has chosen one.
+  const lang = picked ?? (/[\u0900-\u097F]/.test(text) ? "hi" : browserLang());
 
   // "Another message" removes its own button, so put focus back on the message box.
   useEffect(() => {
@@ -52,7 +55,7 @@ function Check() {
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (state.kind === "sending") return;
-    setState({ kind: "sending" });
+    setState({ kind: "sending", ack: REPLY_ACK[lang] });
     setState({ kind: "done", reply: await postCheck({ text, lang, money_moved: moneyMoved }) });
   }
 
@@ -73,6 +76,8 @@ function Check() {
         <div aria-live="assertive">
           {/* Rendered exactly as it was received. */}
           {state.kind === "done" && <Reply text={state.reply} />}
+          {/* docs/flow.md section 9: the fixed acknowledgement while the check runs. */}
+          {state.kind === "sending" && <Reply text={state.ack} />}
         </div>
         {state.kind === "done" ? (
           <button type="button" className="primary" onClick={restart}>

@@ -44,8 +44,9 @@ def _rows(name: str, times: list[float], run_id: str, seed: int, condition: str)
 
 
 def latency_rows(
-    store: object, tagger: object, items: Sequence[Item], *, run_id: str, seed: int
-) -> list[Row]:
+    store: object, tagger: object, items: Sequence[Item], *, run_id: str, seed: int,
+    load_ms: float | None = None,
+) -> list[Row]:  # fmt: skip
     """Inputs are simulated evaluation conversations, so the rows say `simulated`."""
     turns = [t.text for item in items for t in item.turns]
     if not turns:
@@ -75,4 +76,9 @@ def latency_rows(
     rows = _rows("tag_turn", tag_times, run_id, seed, condition)
     if check_times:
         rows += _rows("check", check_times, run_id, seed, condition)
+    for name, times in (("tag_turn", tag_times), ("check", check_times)):
+        if times:
+            rows.append(make_row(run_id, seed, condition, f"{name}_max_ms", max(times), len(times)))
+    if load_ms is not None:  # model load, reported separately (performance.md 6.2)
+        rows.append(make_row(run_id, seed, condition, "tagger_load_ms", load_ms, 1))
     return rows

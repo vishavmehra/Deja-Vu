@@ -36,12 +36,12 @@ class MekoClient(Transport):
         return {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
 
     def list_tools(self) -> list[dict]:
-        self.calls["tools/list"] += 1
+        self._count("tools/list")
         return self._request("tools/list", {})["tools"]
 
     def call(self, tool: str, args: dict[str, Any]) -> Any:
         """One tool call. `None` arguments are left out (Meko refuses unknown arguments)."""
-        self.calls[tool] += 1
+        self._count(tool)
         args = {k: v for k, v in args.items() if v is not None}
         result = self._request("tools/call", {"name": tool, "arguments": args})
         content = result.get("content") or [{}]
@@ -61,7 +61,7 @@ class MekoClient(Transport):
         return data
 
     def rest(self, method: str, path: str, **kwargs: Any) -> Any:
-        self.calls[f"REST {method}"] += 1
+        self._count(f"REST {method}")
         response = self._send(method, REST_URL + path, **kwargs)
         try:
             body = response.json()
@@ -211,6 +211,78 @@ class MekoClient(Transport):
         if not isinstance(data, dict) or not isinstance(data.get("results"), dict):
             raise MekoError("context_search failed: no results object", "bad_reply")
         return data
+
+    def update_conversation(
+        self, pack: str, conversation_id: str, agent_id: str, metadata: dict
+    ) -> None:
+        # VERIFY IN MEKO: creator's agent_id only; does metadata replace or merge? The store
+        # does not rely on it: markers are its own records
+        args = {"conversation_id": conversation_id, "agent_id": agent_id, "datapack_id": pack}
+        self.call("conversation_update", {**args, "metadata": json.dumps(metadata)})
+
+    def _scoped(self, tool: str, pack: str, conversation_id: str, **args: Any) -> Any:
+        return self.call(tool, {**args, "conversation_id": conversation_id, "datapack_id": pack})
+
+    # --- evidence lookup ---
+    def search_memories(
+        self, pack: str, conversation_id: str, query: str, limit: int = 10
+    ) -> list[dict]:
+        """Unpromoted memories only; agent_id does not filter (documented)."""
+        # VERIFY IN MEKO: similarity floor 0.2 and the row shape
+        reply = self._scoped("memory_search", pack, conversation_id, query=query, limit=limit)
+        return reply.get("results") or []
+
+    def get_memory(self, pack: str, conversation_id: str, memory_id: str) -> Any:
+        # VERIFY IN MEKO: reply shape, and whether a promoted memory is still returned
+        return self._scoped("memory_get_by_id", pack, conversation_id, memory_id=memory_id)
+
+    # --- knowledge base ---
+    def search_knowledge(
+        self, pack: str, conversation_id: str, query: str, agent_id: str | None, limit: int
+    ) -> list[dict]:
+        """Uploaded files and promoted memories."""
+        # VERIFY IN MEKO: row shape; datapack_id has no default
+        reply = self._scoped(
+            "knowledgebase_search",
+            pack,
+            conversation_id,
+            query=query,
+            agent_id=agent_id,
+            limit=limit,
+        )
+        return reply.get("results") or []
+
+    def document_status(self, pack: str, conversation_id: str, key: str) -> dict:
+        # VERIFY IN MEKO: states awaiting_upload, indexing, completed, failed, abandoned, oversized
+        return self._scoped(
+            "knowledgebase_document_status", pack, conversation_id, document_key=key
+        )
+
+    # --- self-learning: datapack owner or maintainer only ---
+    # VERIFY IN MEKO: U-02, on the free plan, and every reply shape (undocumented)
+    def learning_status(self, pack: str, conversation_id: str) -> dict:
+        return self._scoped("selflearning_status", pack, conversation_id)
+
+    def learning_query_log(self, pack: str, conversation_id: str, band: str = "low") -> dict:
+        return self._scoped("selflearning_query_log", pack, conversation_id, band=band)
+
+    def learning_shortfalls(self, pack: str, conversation_id: str, todo_id: str) -> dict:
+        return self._scoped("selflearning_shortfalls", pack, conversation_id, todo_id=todo_id)
+
+    def learning_verify(self, pack: str, conversation_id: str, log_id: str) -> dict:
+        return self._scoped("selflearning_verify", pack, conversation_id, log_id=log_id)
+
+    # --- datapack setup ---
+    # VERIFY IN MEKO: all need a real conversation id; reply shapes
+    def create_datapack(self, conversation_id: str, name: str) -> str:
+        args = {"name": name, "conversation_id": conversation_id}
+        return self.call("datapack_create", args)["datapack_id"]
+
+    def list_datapacks(self, conversation_id: str) -> Any:
+        return self.call("datapack_list", {"conversation_id": conversation_id})
+
+    def describe_datapack(self, pack: str, conversation_id: str) -> dict:
+        return self._scoped("datapack_describe", pack, conversation_id)
 
     # --- artifacts and knowledge ---
     def put_artifact(

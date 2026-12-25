@@ -1,8 +1,5 @@
 """Request guards: the shared store, the console key and the check rate limit.
 
-The live store loads its state once per process. A running API therefore does not see what
-the learning runner writes afterwards until it is restarted. There is no reload, by choice.
-
 All limits are in memory and per process: a restart resets them. The per-client limit keys on
 the peer address, so behind a proxy uvicorn needs `--forwarded-allow-ips` set to the proxy's
 address, or every person shares the proxy's one allowance.
@@ -21,14 +18,11 @@ from fastapi import Header, HTTPException, Request, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from adapters.meko.store import Store
+from core import config
 
 RATE_LIMIT = 10  # checks per client address
 RATE_WINDOW_S = 60.0
 MAX_CLIENTS = 10_000  # past this the least recently seen client is forgotten
-# All clients together. A check costs about 2 searches of a free tier that allows roughly
-# 500 to 1,000 for the lifetime of the account, so these are deliberately low.
-GLOBAL_PER_MINUTE = 10  # override: DV_CHECK_PER_MINUTE
-GLOBAL_PER_DAY = 40  # override: DV_CHECK_PER_DAY
 DAY_S = 86_400.0
 # The longest accepted text is under this even when every character is JSON \u-escaped.
 MAX_BODY_BYTES = 64 * 1024
@@ -43,11 +37,14 @@ class RateLimited(Exception):
 
 
 class GlobalCap:
-    """Checks allowed across all clients. Taken only by requests that will reach the store."""
+    """Checks allowed across all clients. Taken only by requests that will reach the store.
+
+    The defaults are in `core/config.py`; the environment variable of the same name wins.
+    """
 
     def __init__(self) -> None:
-        self.per_minute = int(os.environ.get("DV_CHECK_PER_MINUTE") or GLOBAL_PER_MINUTE)
-        self.per_day = int(os.environ.get("DV_CHECK_PER_DAY") or GLOBAL_PER_DAY)
+        self.per_minute = int(os.environ.get("DV_CHECK_PER_MINUTE") or config.DV_CHECK_PER_MINUTE)
+        self.per_day = int(os.environ.get("DV_CHECK_PER_DAY") or config.DV_CHECK_PER_DAY)
         self._hits: deque[float] = deque()
         self._lock = threading.Lock()
 

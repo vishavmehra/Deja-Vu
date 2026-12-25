@@ -265,3 +265,33 @@ def test_verdict_scores_round_trip_and_old_records_still_load():
     assert from_dict(Verdict, data).scam_scores == {}
     with pytest.raises(ValueError):
         from_dict(Verdict, {**data, "schema_version": SCHEMA_VERSION + 1})
+
+
+ODD_TEXTS = ("", "\U0001f600" * 50, "x" * 100_000, "aapka आधार card 123 \u200d")
+
+
+@pytest.mark.parametrize("text", ODD_TEXTS)
+def test_never_raises_on_odd_text(text):
+    for moves in ({}, {PAY: 0.9}):
+        fragment = [Turn(speaker="unknown", text=text, lang="hi-Latn", moves=moves)]
+        assert run(fragment, order_known=True).state in replies.STATE_KEYS
+
+
+def test_repeating_a_no_move_turn_does_not_change_the_verdict():
+    for order_known in (True, False):
+        base = [one(BLOCK), one(ISO)]
+        padded = [turn(), *base, turn(), turn(), turn()]
+        assert run(padded, order_known=order_known) == run(base, order_known=order_known)
+
+
+def test_state_is_monotonic_in_score():
+    rank = {"no_match": 0, "near_match": 1, "match": 2}
+    moves = [AUTH, ACC, THREAT, ISO, URG, BLOCK, HAND, PAY]
+    for order_known in (True, False):
+        rng = random.Random(3)
+        got = [
+            run([one(m) for m in rng.choices(moves, k=rng.randint(1, 5))], order_known=order_known)
+            for _ in range(100)
+        ]
+        ranks = [rank[v.state] for v in sorted(got, key=lambda v: v.score)]
+        assert ranks == sorted(ranks)

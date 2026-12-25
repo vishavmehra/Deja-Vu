@@ -1,0 +1,56 @@
+{
+ "scam": {
+  "fam_digital_arrest": [
+   [
+    [
+     "mv_authority",
+     "mv_accusation",
+     "mv_block_verify",
+     "mv_isolate",
+     "mv_threat"
+    ],
+    8
+   ],
+   [
+    [
+     "mv_threat",
+     "mv_handoff"
+    ],
+    30
+   ],
+   [
+    [
+     "mv_isolate",
+     "mv_proof_prop"
+    ],
+    30
+   ],
+   [
+    [
+     "mv_block_verify",
+     "mv_payment"
+    ],
+    20
+   ]
+  ]
+ },
+ "negatives": {
+  "neg_bank": [
+   [
+    [
+     "mv_authority",
+     "mv_urgency",
+     "mv_authority",
+     "mv_urgency"
+    ],
+    20
+   ]
+  ]
+ },
+ "fragment": [
+  {
+   "mv_authority": 0.95,
+   "mv_urgency": 0.9
+  }
+ ]
+}

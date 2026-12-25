@@ -9,10 +9,12 @@ reply, which still says not to pay.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Protocol
 
+from adapters.meko.records import EdgeRow, StartRow
 from adapters.meko.store import Store
 from core import config, replies
 from core.align import align
@@ -57,7 +59,7 @@ def check(
         # The type only: an exception message can quote the forwarded text.
         log.warning("check %s degraded: %s", check_id, type(error).__name__)
         reply = replies.reply("no_match", None, [], lang, money_moved)
-        _trace_degraded(store, check_id, type(error).__name__, now)
+        _trace_degraded(store, check_id, type(error).__name__, money_moved, now)
     return reply, check_id
 
 
@@ -71,8 +73,17 @@ def _verdict(
     now: str | None,
 ) -> Verdict:
     """Tag, align against shared memory and write the decision trace."""
+    stage_ms: dict[str, float] = {}  # per-stage timings, for the trace only
+    mark = time.perf_counter()
+
+    def lap(stage: str) -> None:
+        nonlocal mark
+        previous, mark = mark, time.perf_counter()
+        stage_ms[stage] = round((mark - previous) * 1000, 1)
+
     lines = [line for raw in text.splitlines() if (line := normalise(raw))]
-    if len(lines) > config.CHECK_MAX_LINES:  # bound the tagging work without dropping text
+    line_count = len(lines)
+    if line_count > config.CHECK_MAX_LINES:  # bound the tagging work without dropping text
         last = config.CHECK_MAX_LINES - 1
         lines[last:] = [" ".join(lines[last:])]
     tagged = []
@@ -85,6 +96,7 @@ def _verdict(
         for probs in tagged
     ]
     seen = sorted({m for turn in turns for m in turn.moves})
+    lap("tag")
 
     families = store.list_families()
     classes = {f.family_id: f.scam_class for f in families}
@@ -94,9 +106,12 @@ def _verdict(
     hits = store.search(" ".join(seen))[: config.CANDIDATE_TOP_N] if seen else []
     found = {hit.family_id for hit in hits}
     candidates = [f for f in scam if f in found] or scam
+    lap("candidates")
 
-    scam_counts = _shared_counts(store, candidates, classes)
-    genuine_counts = _shared_counts(store, genuine, classes)
+    edges, starts = store.list_edges(), store.list_starts()  # one read each, all models
+    scam_counts = _shared_counts(edges, starts, candidates, classes)
+    genuine_counts = _shared_counts(edges, starts, genuine, classes)  # never pruned
+    lap("counts")
     # Lines of one pasted chat are in the order written; align treats a lone line as unordered.
     verdict = align(
         turns,
@@ -105,6 +120,8 @@ def _verdict(
         order_known=True,
         check_id=check_id,
     )
+    if money_moved:  # the key of the reply actually shown
+        verdict = replace(verdict, reply_key="reply_money_moved")
 
     if verdict.family_id is not None:
         versions = store.list_graph_versions(verdict.family_id)
@@ -121,6 +138,7 @@ def _verdict(
             graph_version=versions[-1].version if versions else 0,
             evidence_obs=sorted(evidence),
         )
+    lap("align")
 
     store.write_trace(
         check_id,
@@ -129,6 +147,8 @@ def _verdict(
             "schema_version": SCHEMA_VERSION,
             "verdict": to_dict(verdict),
             "moves": [turn.moves for turn in turns],
+            "lines": line_count,  # over CHECK_MAX_LINES the tail was tagged as one line
+            "stage_ms": stage_ms,
             "candidates": sorted(scam_counts.edges),
             "genuine_models": sorted(genuine_counts.edges),
             "gate_match": config.GATE_MATCH,
@@ -141,7 +161,9 @@ def _verdict(
     return verdict
 
 
-def _trace_degraded(store: Store, check_id: str, reason: str, now: str | None) -> None:
+def _trace_degraded(
+    store: Store, check_id: str, reason: str, money_moved: bool, now: str | None
+) -> None:
     """A minimal trace so a degraded check can still be looked up. Best effort."""
     try:
         store.write_trace(
@@ -150,7 +172,11 @@ def _trace_degraded(store: Store, check_id: str, reason: str, now: str | None) -
             {
                 "schema_version": SCHEMA_VERSION,
                 # Nested like a full check, which is how the trace readers recognise one.
-                "verdict": {"state": "no_match", "evidence_obs": []},
+                "verdict": {
+                    "state": "no_match",
+                    "evidence_obs": [],
+                    "reply_key": "reply_money_moved" if money_moved else "reply_no_match",
+                },
                 "degraded": True,
                 "reason": reason,
                 "checked_at": now,
@@ -160,8 +186,13 @@ def _trace_degraded(store: Store, check_id: str, reason: str, now: str | None) -
         log.warning("check %s not traced: %s", check_id, type(error).__name__)
 
 
-def _shared_counts(store: Store, family_ids: list[str], classes: dict[str, str]) -> Counts:
+def _shared_counts(
+    edges: list[EdgeRow], starts: list[StartRow], family_ids: list[str], classes: dict[str, str]
+) -> Counts:
     """Counts built from corroborated rows only; a family with none is left out."""
-    edges = [to_dict(e) for f in family_ids for e in store.list_edges(f) if e.shared_count > 0]
-    starts = [to_dict(s) for f in family_ids for s in store.list_starts(f)]
-    return from_rows(edges, starts, classes)
+    wanted = set(family_ids)
+    return from_rows(
+        [to_dict(e) for e in edges if e.family_id in wanted and e.shared_count > 0],
+        [to_dict(s) for s in starts if s.family_id in wanted],
+        classes,
+    )

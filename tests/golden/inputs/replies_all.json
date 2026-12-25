@@ -1,0 +1,26 @@
+{
+ "states": [
+  "match",
+  "near_match",
+  "no_match"
+ ],
+ "langs": [
+  "en",
+  "hi",
+  "hi-Latn"
+ ],
+ "next_moves": [
+  [
+   "mv_handoff",
+   0.3
+  ],
+  [
+   "mv_proof_prop",
+   0.2
+  ],
+  [
+   "mv_payment",
+   0.15
+  ]
+ ]
+}

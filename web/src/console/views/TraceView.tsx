@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { getTrace } from "../api";
 import { finding } from "../finding";
 import type { Trace } from "../types";
-import { Table, useLoad, View } from "../ui";
+import { Chip, Table, useLoad, View } from "../ui";
 import { USE_MOCK } from "../../shared/env";
 
 export function TraceView({ id }: { id: string }) {
@@ -45,6 +45,13 @@ function Decision({ t }: { t: Trace }) {
   // The auditor's list also names decoys that corroborated a memory.
   const decoys = t.decoys ?? [...new Set(t.memories.map((m) => m.decoy_id))].sort();
   const rule = (t.rule ?? { gate_match: t.gate_match, gate_near: t.gate_near }) as unknown;
+  const stored = t.trace ?? t;
+  const moves = t.moves_found ?? [...new Set(stored.moves?.flat())];
+  const stages = Object.entries(stored.stage_ms ?? {});
+  const scores = ([["scam family", t.scam_scores], ["ordinary contact", t.genuine_scores]] as const)
+    .flatMap(([kind, map]) => Object.entries(map ?? {}).map(([model, score]) => ({ kind, model, score })))
+    .sort((a, b) => b.score - a.score);
+  const isCheck = t.state != null;
   return (
     <>
       <dl className="facts">
@@ -55,7 +62,23 @@ function Decision({ t }: { t: Trace }) {
         <div><dt>Graph version</dt><dd>{t.graph_version ?? "not recorded"}</dd></div>
         {t.reply_key && <div><dt>Reply key</dt><dd>{t.reply_key}</dd></div>}
       </dl>
+      {isCheck && (
+        <>
+          <h2>Moves found</h2>
+          {moves.length ? <ul className="chips">{moves.map((m) => <li key={m}>{m}</li>)}</ul>
+            : <p className="muted">No move was found.</p>}
+          <Table
+            caption="Scam families compared with ordinary contact"
+            head={["Model", "Kind", "Raw fragment score"]}
+            empty="No model scores recorded."
+            rows={scores.map((s) => ({ key: `${s.kind} ${s.model}`, cells: [s.model, s.kind, s.score.toFixed(2)] }))}
+          />
+        </>
+      )}
       <p className="muted">Rule: {typeof rule === "string" ? rule : JSON.stringify(rule)}</p>
+
+      {stored.reason && <p>Reason: {stored.reason}</p>}
+      {!!stored.session_ids?.length && <p className="muted">Sessions weighed: {stored.session_ids.join(", ")}</p>}
 
       <h2>Memory learned by {decoys.length} {decoys.length === 1 ? "decoy" : "decoys"}</h2>
       <ul className="chips">{decoys.map((d) => <li key={d}>{d}</li>)}</ul>
@@ -66,10 +89,21 @@ function Decision({ t }: { t: Trace }) {
         empty="No memories were used for this decision."
         rows={t.memories.map((m) => ({
           key: m.obs_id,
-          cells: [m.obs_id, finding(m), m.decoy_id, m.session_id, <span className={`tag ${m.status}`}>{m.status}</span>],
+          cells: [m.obs_id, finding(m), m.decoy_id, m.session_id, <Chip kind={m.status} />],
         }))}
       />
+      {t.learned_by && <LearnedBy rows={t.learned_by} />}
       {!!t.missing_obs?.length && <p className="error">No longer in memory: {t.missing_obs.join(", ")}</p>}
+
+      {stored.lines !== undefined && <p className="muted">Lines read: {stored.lines}</p>}
+      {stages.length > 0 && (
+        <Table
+          caption="Time per stage"
+          head={["Stage", "Milliseconds"]}
+          empty="Not yet measured."
+          rows={stages.map(([stage, ms]) => ({ key: stage, cells: [stage, ms] }))}
+        />
+      )}
 
       {t.next_moves && (
         <Table
@@ -79,6 +113,37 @@ function Decision({ t }: { t: Trace }) {
           rows={t.next_moves.map(([move, p]) => ({ key: move, cells: [move, p.toFixed(2)] }))}
         />
       )}
+    </>
+  );
+}
+
+const SOURCES = [
+  ["real", "Real sessions"],
+  ["simulated", "Simulated, self-authored sessions"],
+  [null, "Sessions with no recorded source"],
+] as const;
+
+/** One table per source, so real and simulated sessions never share one. */
+function LearnedBy({ rows }: { rows: NonNullable<Trace["learned_by"]> }) {
+  if (!rows.length) return <p className="muted">No sessions recorded.</p>;
+  return (
+    <>
+      <h2>Which decoys learned it, and where</h2>
+      {SOURCES.map(([source, title]) => {
+        const mine = rows.filter((r) => r.source === source);
+        return mine.length > 0 && (
+          <Table
+            key={title}
+            caption={title}
+            head={["Decoy", "Session", "Source"]}
+            empty="No sessions recorded."
+            rows={mine.map((l) => ({
+              key: `${l.decoy_id} ${l.session_id}`,
+              cells: [l.decoy_id, l.session_id, source ? <Chip kind={source} /> : "not recorded"],
+            }))}
+          />
+        );
+      })}
     </>
   );
 }

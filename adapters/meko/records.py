@@ -21,6 +21,24 @@ class SearchHit:
 
 
 @dataclass(frozen=True)
+class SearchMeta:
+    """What Meko said about one datapack's last search (U-02, tokens per lookup). Not stored."""
+
+    datapack: str
+    match_quality: str | None = None  # "high" / "mid" / "low" band
+    agent_hint: str | None = None
+    token_savings: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class LearningGap:
+    """One datapack's self-learning report: quality and open to-dos, as Meko returned it."""
+
+    datapack: str
+    report: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class Family:
     family_id: str
     label: str

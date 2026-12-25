@@ -67,7 +67,8 @@ class LiveTables(FakeTables):
         self._loaded = False
         self._seq = 0
         self._done: set[str] = set()  # idempotency keys already applied
-        self._buffer: dict[tuple[str, str], list[dict]] = {}  # (pack, table) -> rows
+        # (pack, table, writing agent) -> rows; "" for traces, which share one batch
+        self._buffer: dict[tuple[str, str, str], list[dict]] = {}
         self._anchors: dict[str, str] = {}  # pack -> working conversation id
         self._observations: dict[str, Observation] = {}
         self._writers: dict[str, str] = {}
@@ -148,12 +149,16 @@ class LiveTables(FakeTables):
         return True
 
     @locked
-    def _write(self, table: str, pack_name: str, op: str, key: Any, *args: Any) -> None:
+    def _write(
+        self, agent_id: str, table: str, pack_name: str, op: str, key: Any, *args: Any
+    ) -> None:
         self._load()
-        row = {"seq": self._next_seq(), "op": op, "k": key, "a": list(args)}
+        row = {"seq": self._next_seq(), "op": op, "k": key, "a": list(args), "by": agent_id}
         row = json.loads(dumps(row))  # exactly what a reload will see
         if self._apply(row):
-            self._buffer.setdefault((self._pack(pack_name), table), []).append(row)
+            # one batch of traces per flush: a decision turn per agent would cost turn quota
+            group = "" if table == "trace" else agent_id
+            self._buffer.setdefault((self._pack(pack_name), table, group), []).append(row)
 
     def flush(self) -> None:
         """Markers go last: a session is only marked once everything else is saved."""
@@ -173,16 +178,18 @@ class LiveTables(FakeTables):
     def _send_rows(self, pending: dict) -> list[tuple[str, list[dict]]]:
         """Sends and removes rows from `pending`; returns the trace batches sent."""
         traces: list[tuple[str, list[dict]]] = []
-        for pack, table in sorted(pending, key=lambda k: k[1] == "marker"):
-            rows = pending[(pack, table)]
+        for pack, table, group in sorted(pending, key=lambda k: k[1] == "marker"):
+            rows = pending[(pack, table, group)]
             while rows:
                 count = len(rows)
                 while count > 1 and len(dumps(rows[:count])) > MAX_ENVELOPE_CHARS:
                     count //= 2
                 chunk = rows[:count]
                 envelope = {"dv_table": table, "schema_version": SCHEMA_VERSION, "rows": chunk}
+                writers = {row["by"] for row in chunk}
+                agent_id = writers.pop() if len(writers) == 1 else STORE_AGENT
                 self.client.add_memory(
-                    pack, self._anchor(pack), STORE_AGENT, dumps(envelope), {"dv_table": table}
+                    pack, self._anchor(pack), agent_id, dumps(envelope), {"dv_table": table}
                 )
                 del rows[:count]
                 if table == "trace":
@@ -217,6 +224,7 @@ class LiveTables(FakeTables):
     def upsert_family(self, family: Family, agent_id: str) -> None:
         check_schema_version(family.schema_version)
         self._write(
+            agent_id,
             "family",
             family.family_id,
             "family",
@@ -227,34 +235,36 @@ class LiveTables(FakeTables):
     def upsert_edge(self, delta: EdgeRow, key: str, agent_id: str) -> None:
         check_schema_version(delta.schema_version)
         pk = [delta.family_id, delta.from_move, delta.to_move, delta.response_class, key]
-        self._write("edge", delta.family_id, "edge", pk, to_dict(delta), key)
+        self._write(agent_id, "edge", delta.family_id, "edge", pk, to_dict(delta), key)
 
     def upsert_start(self, delta: StartRow, key: str, agent_id: str) -> None:
         check_schema_version(delta.schema_version)
         pk = [delta.family_id, delta.move, key]
-        self._write("start", delta.family_id, "start", pk, to_dict(delta), key)
+        self._write(agent_id, "start", delta.family_id, "start", pk, to_dict(delta), key)
 
     def put_entity(self, entity: Entity, agent_id: str) -> None:
         check_schema_version(entity.schema_version)
         key = [entity.entity_id, sorted(entity.sessions)]
-        self._write("entity", "intel", "entity", key, to_dict(entity))
+        self._write(agent_id, "entity", "intel", "entity", key, to_dict(entity))
 
     def add_entity_session(self, entity_id: str, session_id: str, agent_id: str) -> None:
         key = [entity_id, session_id]
-        self._write("entity_session", "intel", "entity_session", key, entity_id, session_id)
+        self._write(
+            agent_id, "entity_session", "intel", "entity_session", key, entity_id, session_id
+        )
 
     def add_graph_version(self, row: GraphVersionRow, agent_id: str) -> None:
         check_schema_version(row.schema_version)
         key = [row.family_id, row.version]
-        self._write("graph_version", "ops", "graph_version", key, to_dict(row))
+        self._write(agent_id, "graph_version", "ops", "graph_version", key, to_dict(row))
 
     def create_assignment(self, assignment: Assignment, agent_id: str) -> None:
         check_schema_version(assignment.schema_version)
         key = assignment.assign_id
-        self._write("assignment", "ops", "assignment", key, to_dict(assignment))
+        self._write(agent_id, "assignment", "ops", "assignment", key, to_dict(assignment))
 
     def take_assignment(self, assign_id: str, session_id: str, agent_id: str) -> bool:
-        self._write("assignment", "ops", "take", assign_id, assign_id, session_id)
+        self._write(agent_id, "assignment", "ops", "take", assign_id, assign_id, session_id)
         return self._taken[assign_id] == session_id
 
     def add_benchmark_row(self, row: BenchmarkRow, agent_id: str) -> None:
@@ -262,7 +272,7 @@ class LiveTables(FakeTables):
         if row.source not in ("real", "simulated"):
             raise ValueError(f"benchmark source must be real or simulated, not {row.source!r}")
         key = [row.run_id, row.condition, row.metric, row.source]
-        self._write("benchmark_run", "ops", "benchmark", key, to_dict(row))
+        self._write(agent_id, "benchmark_run", "ops", "benchmark", key, to_dict(row))
 
     # --- tables: fold ---
     def _do_family(self, seq: int, data: dict) -> None:

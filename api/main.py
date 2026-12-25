@@ -2,16 +2,20 @@
 
 `POST /check` is public. Every GET route needs the console key. The forwarded text is handed
 to the checker and nowhere else: never logged, stored or echoed by this layer.
+
+The store is refreshed before every check and every console read, so nothing is served from
+before another process's last write (technical-doc 7.4, architecture 8.4).
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import threading
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -29,6 +33,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from adapters.meko.records import BenchmarkRow
 from adapters.meko.store import MekoError, Store, get_store
 from agents import checker
 from agents.checker import check
@@ -62,14 +67,16 @@ def post_check(
         raise RateLimited(body.model_dump())
     check_id = secrets.token_urlsafe(16)  # unguessable, so deliberately not seeded
     try:
-        reply, check_id = check(
-            body.text,
-            body.lang,
-            store,
-            check_id=check_id,
-            money_moved=body.money_moved,
-            now=datetime.now(UTC).isoformat(),
-        )
+        with store.purpose("check"):
+            store.refresh()  # if it fails, answer no-match rather than judge on stale memory
+            reply, check_id = check(
+                body.text,
+                body.lang,
+                store,
+                check_id=check_id,
+                money_moved=body.money_moved,
+                now=datetime.now(UTC).isoformat(),
+            )
     except Exception as error:
         # The type only: an exception message can quote the forwarded text.
         log.warning("check %s failed: %s", check_id, type(error).__name__)
@@ -84,71 +91,90 @@ def _save(store: Store, check_id: str) -> None:
     if not _flush_lock.acquire(blocking=False):
         return
     try:
-        store.flush()
+        with store.purpose("check"):
+            store.flush()
     except Exception as error:
         log.warning("check %s not saved: %s", check_id, type(error).__name__)
     finally:
         _flush_lock.release()
 
 
+@contextmanager
+def _console_read(store: Store) -> Iterator[None]:
+    """One console request: current state, its calls counted as "console"."""
+    # Used inside the route, not as a dependency: the purpose is per thread.
+    with store.purpose("console"):
+        store.refresh()
+        yield
+
+
 @console.get("/check/{check_id}/trace")
 def get_trace(check_id: str, store: SharedStore) -> dict[str, Any]:
-    explained = store.read_trace(f"auditor:explain:{check_id}")
-    if explained is not None:
-        # The verdict fields the trace view needs sit nested inside the explained trace.
-        nested = explained.payload.get("trace", {}).get("verdict", {})
-        return {**nested, **explained.payload}
-    record = store.read_trace(check_id)  # the checker's trace id is the check id
-    if record is None or "verdict" not in record.payload:
-        raise HTTPException(404)
-    payload = dict(record.payload)
-    verdict = payload.pop("verdict")
-    known = {o.obs_id: o for o in store.list_observations(include_superseded=True)}
-    memories = [to_dict(known[i]) for i in verdict["evidence_obs"] if i in known]
-    return {**payload, **verdict, "memories": memories}
+    with _console_read(store):
+        explained = store.read_trace(f"auditor:explain:{check_id}")
+        if explained is not None:
+            # The verdict fields the trace view needs sit nested inside the explained trace.
+            nested = explained.payload.get("trace", {}).get("verdict", {})
+            return {**nested, **explained.payload}
+        record = store.read_trace(check_id)  # the checker's trace id is the check id
+        if record is None or "verdict" not in record.payload:
+            raise HTTPException(404)
+        payload = dict(record.payload)
+        verdict = payload.pop("verdict")
+        known = {o.obs_id: o for o in store.list_observations(include_superseded=True)}
+        memories = [to_dict(known[i]) for i in verdict["evidence_obs"] if i in known]
+        return {**payload, **verdict, "memories": memories}
 
 
-def _latest_missing_mass(store: Store) -> float | None:
-    """Last round of the newest shared-on run. The benchmark measures it over all families."""
+def _newest_mass(rows: list[BenchmarkRow], condition: str) -> BenchmarkRow | None:
+    """Highest round of the newest run of one condition. Multi-seed means have longer labels."""
     # VERIFY IN MEKO: benchmark rows come back in the order they were written
-    rows = [
-        r
-        for r in store.list_benchmark_rows(source="simulated")
-        if r.condition == "shared_on" and r.metric.startswith("missing_mass@r")
-    ]
-    if not rows:
+    mine = [r for r in rows if r.condition == condition and r.metric.startswith("missing_mass@r")]
+    if not mine:
         return None
-    run = [r for r in rows if r.run_id == rows[-1].run_id]
-    return max(run, key=lambda r: int(r.metric.rsplit("r", 1)[-1])).value
+    run = [r for r in mine if r.run_id == mine[-1].run_id]
+    return max(run, key=lambda r: int(r.metric.rsplit("r", 1)[-1]))
+
+
+def _mass_fields(rows: list[BenchmarkRow], family_id: str) -> dict[str, Any]:
+    """The family's own figure, else the all-families one. Never computed or filled in here."""
+    own = _newest_mass(rows, f"shared_on;family={family_id}")
+    row = own or _newest_mass(rows, "shared_on")
+    return {
+        "missing_mass": row.value if row else None,
+        "missing_mass_scope": "family" if own else "all_families",
+        "missing_mass_source": row.source if row else None,
+    }
 
 
 @console.get("/families")
 def get_families(store: SharedStore) -> list[dict[str, Any]]:
-    missing = _latest_missing_mass(store)
-    return [
-        {
-            **to_dict(f),
-            "sessions": len(store.list_conversations(family=f.family_id)),
-            "missing_mass": missing,
-            "missing_mass_scope": "all_families",  # not this family's own figure
-        }
-        for f in store.list_families()
-    ]
+    with _console_read(store):
+        rows = store.list_benchmark_rows(source="simulated")  # never mixed with real (I-8)
+        return [
+            {
+                **to_dict(f),
+                "sessions": len(store.list_conversations(family=f.family_id)),
+                **_mass_fields(rows, f.family_id),
+            }
+            for f in store.list_families()
+        ]
 
 
 @console.get("/families/{family_id}/graph")
 def get_graph(family_id: str, store: SharedStore) -> dict[str, Any]:
-    if family_id not in {f.family_id for f in store.list_families()}:
-        raise HTTPException(404)
-    edges = store.list_edges(family_id)
-    versions = store.list_graph_versions(family_id)
-    seen = {move for e in edges for move in (e.from_move, e.to_move)}
-    return {
-        "family_id": family_id,
-        "graph_version": versions[-1].version if versions else 0,
-        "moves": [m for m in MOVES if m in seen],
-        "edges": [to_dict(e) for e in edges],
-    }
+    with _console_read(store):
+        if family_id not in {f.family_id for f in store.list_families()}:
+            raise HTTPException(404)
+        edges = store.list_edges(family_id)
+        versions = store.list_graph_versions(family_id)
+        seen = {move for e in edges for move in (e.from_move, e.to_move)}
+        return {
+            "family_id": family_id,
+            "graph_version": versions[-1].version if versions else 0,
+            "moves": [m for m in MOVES if m in seen],
+            "edges": [to_dict(e) for e in edges],
+        }
 
 
 @console.get("/memory")
@@ -158,22 +184,34 @@ def get_memory(
     status: Literal["private", "shared", "quarantined"] | None = None,
     page: Annotated[int, Query(ge=1)] = 1,
 ) -> dict[str, Any]:
-    rows = store.list_observations(family=family, status=status)
-    start = (page - 1) * PAGE_SIZE
-    return {
-        "items": [to_dict(o) for o in rows[start : start + PAGE_SIZE]],
-        "page": page,
-        "pages": max(1, -(-len(rows) // PAGE_SIZE)),
-    }
+    with _console_read(store):
+        rows = store.list_observations(family=family, status=status)
+        start = (page - 1) * PAGE_SIZE
+        return {
+            "items": [to_dict(o) for o in rows[start : start + PAGE_SIZE]],
+            "page": page,
+            "pages": max(1, -(-len(rows) // PAGE_SIZE)),
+        }
 
 
 @console.get("/bench/latest")
 def get_bench(store: SharedStore) -> dict[str, list[dict[str, Any]]]:
-    # One list per source, never merged (I-8).
-    return {
-        source: [to_dict(r) for r in store.list_benchmark_rows(source=source)]
-        for source in ("real", "simulated")
-    }
+    with _console_read(store):
+        # One list per source, never merged (I-8).
+        return {source: _latest_rows(store, source) for source in ("real", "simulated")}
+
+
+def _latest_rows(store: Store, source: Literal["real", "simulated"]) -> list[dict[str, Any]]:
+    """Rows of the newest run of each condition: one run need not cover every condition."""
+    # VERIFY IN MEKO: benchmark rows come back in the order they were written
+    rows = store.list_benchmark_rows(source=source)
+    newest = {_run_group(r.condition): r.run_id for r in rows}
+    return [to_dict(r) for r in rows if r.run_id == newest[_run_group(r.condition)]]
+
+
+def _run_group(condition: str) -> str:
+    """Breakdown rows (per family, per datapack) age out with their condition's newer runs."""
+    return re.sub(r";(family=|datapack=|token_savings )[^;]*", "", condition)
 
 
 def _warm_up(name: str, load: Callable[[], object]) -> None:
@@ -187,7 +225,8 @@ def _warm_up(name: str, load: Callable[[], object]) -> None:
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.store = get_store()  # the fake refuses to be built outside pytest (I-14)
-    _warm_up("store", app.state.store.warm)
+    with app.state.store.purpose("check"):
+        _warm_up("store", app.state.store.warm)
     _warm_up("tagger", lambda: checker.get_tagger().tag_many(["warm"]))
     app.state.hits = {}
     app.state.cap = GlobalCap()
@@ -209,6 +248,13 @@ async def _invalid_request(request: Request, error: RequestValidationError) -> R
     return Response(status_code=422)
 
 
+async def _unreadable_body(request: Request, error: Exception) -> Response:
+    """The framework answers 400 to a body it cannot decode, before the route is reached."""
+    if request.url.path == "/check":
+        return _refused(None, 422, "invalid_request")
+    return Response(status_code=400)
+
+
 async def _rate_limited(request: Request, error: RateLimited) -> JSONResponse:
     return _refused(error.body, 429, "rate_limited")
 
@@ -228,6 +274,7 @@ def create_app() -> FastAPI:
     app = FastAPI(lifespan=_lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(RateLimited, _rate_limited)
+    app.add_exception_handler(400, _unreadable_body)
     # a handler for this type runs inside the CORS middleware, so the browser can read it
     app.add_exception_handler(MekoError, _store_unavailable)
     app.add_middleware(BodyLimit, refuse=_too_large)  # added first, so CORS wraps it

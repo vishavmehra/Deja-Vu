@@ -11,9 +11,16 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from adapters.llm.base import LLM, LLMError
+from adapters.llm.base import LLM
 from bench import baselines
-from bench.experiments import make_row, move_model
+from bench.baseline_rows import raw_cost_rows
+from bench.experiments import (
+    _context_tokens,
+    make_row,
+    move_model,
+    paired_difference,
+    token_rows,
+)
 from bench.metrics import EvalTurn, Item, Row, bootstrap, score, upper_bound_95
 from bench.tagger_eval import tagger_rows
 from core import config
@@ -41,6 +48,7 @@ def _is_negative(record: dict) -> bool:
 def evaluate_real(
     store: object, tagger: object, *, run_id: str, seed: int,
     gold_dir: str | Path = seed_gold.DEFAULT_DATA, llm: LLM | None = None,
+    log: Path | None = None,
 ) -> list[Row]:  # fmt: skip
     """Tagger metrics, then next-step and detection on the frozen real test split.
 
@@ -53,14 +61,22 @@ def evaluate_real(
         print("real: n=0, not measured")
         return []
     rows = tagger_rows(records, tagger, run_id, seed)
-    return rows + evaluate_records(
-        records, store, tagger, run_id=run_id, seed=seed, source="real", llm=llm
+    rows += evaluate_records(
+        records, store, tagger, run_id=run_id, seed=seed, source="real", llm=llm, log=log
     )
+    # Section 2.1: all items, and `verbatim` alone where there are any.
+    verbatim = [r for r in records if r.get("fidelity") == "verbatim" or _is_negative(r)]
+    if any(not _is_negative(r) for r in verbatim) and len(verbatim) < len(records):
+        rows += evaluate_records(
+            verbatim, store, tagger, run_id=run_id, seed=seed, source="real", llm=llm,
+            log=log, prefix="verbatim_only;",
+        )  # fmt: skip
+    return rows
 
 
 def evaluate_records(
     records: Sequence[dict], store: object, tagger: object, *, run_id: str, seed: int,
-    source: str, llm: LLM | None = None, prefix: str = "",
+    source: str, llm: LLM | None = None, prefix: str = "", log: Path | None = None,
 ) -> list[Row]:  # fmt: skip
     """Labelled conversations against the store's model. `source` is that of the records."""
     classes = {f.family_id: f.scam_class for f in store.list_families()}
@@ -74,16 +90,20 @@ def evaluate_records(
     items: list[Item] = []
     fragments: list[tuple[str, bool, list[Turn]]] = []  # (id, is negative, scammer turns)
     for record in records:
-        heard = [t for t in record["turns"] if t.get("speaker") != "target" and not t.get("quoted")]
+        negative = _is_negative(record)
+        # A genuine public warning quotes scammers, and the checker sees those words too,
+        # so a negative keeps its quoted turns (section 2.3).
+        heard = [
+            t for t in record["turns"]
+            if t.get("speaker") != "target" and (negative or not t.get("quoted"))
+        ]  # fmt: skip
         if not heard:
             continue
         tagged = [
             Turn("unknown", t["text"], record.get("lang", ""), probs)
             for t, probs in zip(heard, tagger.tag_many([t["text"] for t in heard]), strict=True)
         ]
-        negative = _is_negative(record)
-        if negative or record.get("family") in FAMILIES:
-            fragments.append((record["item_id"], negative, tagged))
+        fragments.append((record["item_id"], negative, tagged))  # every family counts
         if not negative and record.get("family") in FAMILIES:
             turns = tuple(
                 EvalTurn(t.text, top_move(t), frozenset(gold.get("moves", [])))
@@ -92,30 +112,52 @@ def evaluate_records(
             items.append(Item(record["item_id"], record["family"], turns))
 
     label = (run_id, seed, prefix, source)
-    rows = _accuracy(store, tagger, counts, items, label, llm)
+    rows = _accuracy(store, tagger, counts, items, label, llm, log)
+    rows += _lookup_rows(counts, items, label)
     return rows + _detection(counts, genuine, fragments, label)
 
 
-def _accuracy(store, tagger, counts, items, label, llm) -> list[Row]:
+def _lookup_rows(counts, items, label) -> list[Row]:
+    """Sessions scored, and what one of our lookups loads from memory."""
+    run_id, seed, prefix, source = label
+    base = (run_id, seed, f"{prefix}move_model;{TRAINED_ON}")
+    rows = []
+    if scored := [i for i in items if sum(bool(t.truth) for t in i.turns) > 1]:
+        rows.append(make_row(*base, "sessions", len(scored), len(scored), source=source))
+    loaded = [_context_tokens(counts, family) for family in sorted({i.family for i in items})]
+    if loaded:
+        metric = "context_tokens_per_lookup"
+        rows.append(make_row(*base, metric, sum(loaded) / len(loaded), len(loaded), source=source))
+        rows += token_rows(*base, metric, loaded, source)
+        rows.append(make_row(*base, "model_tokens_per_lookup", 0, len(items), source=source))
+    return rows
+
+
+def _accuracy(store, tagger, counts, items, label, llm, log) -> list[Row]:
     run_id, seed, prefix, source = label
     sessions = [
         s for s in store.list_conversations()
         if s.family_hint and s.source == "simulated" and any(t.moves for t in s.turns)
     ]  # fmt: skip
     predictors = {"move_model": move_model(counts)}
+    raw = ours = None
     if sessions:
         predictors["baseline_ngram"] = baselines.bigram(sessions)
         predictors["baseline_pooled"] = baselines.pooled(sessions, tagger.encoder)
         if llm is not None:
-            raw = baselines.RawLLM(sessions, tagger.encoder, llm)
+            raw = baselines.RawLLM(sessions, tagger.encoder, llm, log)
             predictors["baseline_raw_llm"] = raw.predict
     rows = []
     for name, predict in predictors.items():
-        try:
-            hits = score(items, [predict])
-        except LLMError as error:
-            print(f"{source} {name}: not measured ({type(error).__name__})")
+        hits = score(items, [predict])
+        if name == "baseline_raw_llm" and raw.unusable:
+            print(f"{source} {name}: not measured (every call failed)")
             continue
+        if name == "move_model":
+            ours = hits
+        elif ours:
+            diff = f"{prefix}move_model-minus-{name};{TRAINED_ON}"
+            rows += paired_difference(ours, hits, run_id, seed, diff, source)
         for k, metric in ((0, "next_top1"), (1, "next_top3")):
             if not hits:
                 continue
@@ -124,6 +166,9 @@ def _accuracy(store, tagger, counts, items, label, llm) -> list[Row]:
             n = sum(h[2] for h in hits.values())
             rows.append(make_row(run_id, seed, f"{prefix}{name};{TRAINED_ON}", metric, value, n,
                                  low, high, source=source))  # fmt: skip
+    if raw is not None:
+        cost = raw_cost_rows(raw, run_id, seed, source)
+        rows += [replace(r, condition=f"{prefix}{r.condition};{TRAINED_ON}") for r in cost]
     return rows
 
 
