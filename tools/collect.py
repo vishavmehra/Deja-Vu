@@ -87,6 +87,10 @@ DATASETS: dict[str, dict[str, Any]] = {
 class Refused(Exception):
     """The server said no (403, 429) or failed. Nothing more is requested; nothing is retried."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class Polite:
     """httpx with a per-host pause, a size cap and a stop on refusal."""
@@ -115,7 +119,9 @@ class Polite:
         try:
             with self._client.stream(method, url, **kwargs) as reply:
                 if reply.status_code != 200:
-                    raise Refused(f"{host} answered {reply.status_code}; stopped")
+                    raise Refused(
+                        f"{host} answered {reply.status_code}; stopped", reply.status_code
+                    )
                 body = bytearray()
                 for chunk in reply.iter_bytes():
                     body += chunk

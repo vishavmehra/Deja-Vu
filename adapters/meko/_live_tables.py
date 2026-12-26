@@ -18,6 +18,7 @@ fake and the live store cannot drift apart.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -27,7 +28,7 @@ from typing import Any
 
 from adapters.meko._fake_tables import FakeTables
 from adapters.meko._transport import TRANSIENT_CODES
-from adapters.meko.client import MekoClient, MekoError
+from adapters.meko.client import NOT_YET_THERE, MekoClient, MekoError
 from adapters.meko.records import BenchmarkRow, EdgeRow, Family, GraphVersionRow, StartRow
 from core import config
 from core.types import (
@@ -39,6 +40,8 @@ from core.types import (
     from_dict,
     to_dict,
 )
+
+log = logging.getLogger(__name__)
 
 STORE_AGENT = "dv-store"
 # VERIFY IN MEKO: the real size limit of a memory (NOT IN DOCS)
@@ -218,7 +221,14 @@ class LiveTables(FakeTables):
                         if rows:
                             self._buffer[key] = rows + self._buffer.get(key, [])
             for pack, rows in traces:
-                self._trace_turn(pack, rows)
+                try:
+                    self._trace_turn(pack, rows)
+                except MekoError as error:
+                    # The rows are saved; only the visible copy is lost. Stopping here would
+                    # kill the run. Quota and access refusals still raise.
+                    if error.code not in NOT_YET_THERE:
+                        raise
+                    log.warning("decision-log turn not written: %s", error.code)
 
     def _send_rows(self, pending: dict) -> list[tuple[str, list[dict]]]:
         """Sends and removes rows from `pending`; returns the trace batches sent."""

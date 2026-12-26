@@ -22,6 +22,8 @@ MCP_URL = "https://mcp.mekodata.ai/mcp"
 REST_URL = "https://api.mekodata.ai/api/v1"
 # VERIFY IN MEKO: requests without a User-Agent header are rejected, and any value is accepted
 USER_AGENT = "deja-vu/0.1"
+# Codes of a turn refused because the new conversation is not there yet.
+NOT_YET_THERE = frozenset({"not_found", "agent_id_mismatch"})
 
 
 class MekoClient(ClientExtras):
@@ -116,15 +118,19 @@ class MekoClient(ClientExtras):
             "plan": plan,
             "datapack_id": pack,
         }
-        try:
-            self.call("conversation_add_message", args)
-        except MekoError as error:
-            # documented race right after create; the seed makes the retry safe
-            # VERIFY IN MEKO: the race is reported with the codes not_found / agent_id_mismatch
-            if error.code not in {"not_found", "agent_id_mismatch"}:
-                raise
-            self._sleep(1.0)
-            self.call("conversation_add_message", args)
+        # documented race right after create; the seed makes the retry safe
+        # VERIFY IN MEKO: the race is reported with the codes not_found / agent_id_mismatch
+        # VERIFY IN MEKO: how long it lasts (seen live to outlast 1 s), and whether a refused
+        # try costs a conversation turn
+        for wait in config.MEKO_NEW_CONVERSATION_WAITS_S:
+            try:
+                self.call("conversation_add_message", args)
+                return
+            except MekoError as error:
+                if error.code not in NOT_YET_THERE:
+                    raise
+                self._sleep(wait)
+        self.call("conversation_add_message", args)
 
     def conversations(self, pack: str) -> list[dict]:
         found: list[dict] = []

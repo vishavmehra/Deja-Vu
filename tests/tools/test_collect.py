@@ -7,7 +7,7 @@ import json
 import httpx
 
 from core import config
-from tools import collect
+from tools import collect, collect_reports
 from tools.collect_scrub import scrub
 
 _DIALOGUE = 'dialogue\n"Suspect: Call +91 98765 43210 now.  Innocent: Why?"\n'
@@ -96,3 +96,91 @@ def test_reddit_waits_stops_on_429_and_keeps_no_author(tmp_path) -> None:
     assert written == 1 and len(calls) == 3  # nothing after the refusal
     assert waits == [config.COLLECT_MIN_INTERVAL_S]  # second request to oauth.reddit.com
     assert "poster_name" not in path.read_text(encoding="utf-8")
+
+
+def _entry(url: str, text: str = "Caller claimed to be an officer.", quote: str = "") -> dict:
+    step = {"speaker": "scammer", "text": text, **({"quote": quote} if quote else {})}
+    return {
+        "url": url,
+        "publisher": "Example",
+        "date": None,
+        "title": "Invented case",
+        "family": "fam_digital_arrest",
+        "kind": "scam",
+        "lang": "en",
+        "fidelity": "reconstruction",
+        "terms": "invented",
+        "steps": [step],
+    }
+
+
+def _robots(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "shut.example.com":
+        return httpx.Response(200, text="User-agent: ClaudeBot\nDisallow: /\n")
+    if request.url.host == "down.example.com":
+        return httpx.Response(403)
+    if request.url.path == "/page":
+        return httpx.Response(200, text="<p>He said: <b>Call +91 98765 43210</b></p>")
+    return httpx.Response(404)  # no robots.txt
+
+
+def test_report_record_is_scrubbed_labelled_and_traceable() -> None:
+    robots = collect_reports.Robots(_client(_robots))
+    url = "https://ok.example.com/page?PRID=7"
+    entries = [
+        _entry(url + "#1", quote="Call +91 98765 43210"),
+        _entry(url + "#2", "A second case."),
+    ]
+    one, two = collect_reports.from_reports(entries, robots)
+    assert one["source_url"] == url and one["origin_id"] == two["origin_id"]  # one page, one origin
+    assert one["turns"] == [
+        {"speaker": "scammer", "text": "Caller claimed to be an officer.", "quote": "Call [PHONE]"}
+    ]
+    assert one["real_or_synthetic"] == "reconstructed" and one["fidelity"] == "reconstruction"
+    assert "redacted_by" not in one
+
+
+def test_verbatim_words_must_be_on_the_page(capsys) -> None:
+    def entry(words: str) -> dict:
+        made = _entry("https://ok.example.com/page", words)
+        made["steps"][0]["verbatim"] = True
+        return made | {"place": "Pune, Maharashtra", "target_paid": False}
+
+    robots = collect_reports.Robots(_client(_robots))
+    real, made_up = collect_reports.from_reports(
+        [entry("Call +91 98765 43210"), entry("Pay now or be arrested")], robots
+    )
+    assert real["fidelity"] == "verbatim" and real["turns"][0]["verbatim"] is True
+    assert real["turns"][0]["text"] == "Call [PHONE]" and real["target_paid"] is False
+    assert made_up is None and "not on the page" in capsys.readouterr().out
+
+
+def test_report_skips_disallowed_hosts_and_copied_text(capsys) -> None:
+    entries = [
+        _entry("https://shut.example.com/a"),
+        _entry("https://down.example.com/a"),
+        _entry("https://ok.example.com/long", "x" * (config.COLLECT_MAX_STEP_CHARS + 1)),
+        _entry(
+            "https://ok.example.com/quote",
+            quote="word " * (config.COLLECT_MAX_QUOTE_WORDS + 1),
+        ),
+    ]
+    robots = collect_reports.Robots(_client(_robots))
+    assert list(collect_reports.from_reports(entries, robots)) == [None] * 4
+    assert capsys.readouterr().out.count("skipped") == 4
+
+
+def test_read_stops_a_host_on_429_but_not_on_404(capsys) -> None:
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        status = {"/gone": 404, "/stop": 429, "/robots.txt": 404}.get(request.url.path, 200)
+        body = "<nav>" + "menu " * 40 + "</nav><p>" + "word " * 30 + "</p>"
+        return httpx.Response(status, text=body)
+
+    urls = [f"https://a.example.com/{p}" for p in ("gone", "page", "stop", "later")]
+    collect_reports.read(urls, _client(handler))
+    assert asked == ["/robots.txt", "/gone", "/page", "/stop"]
+    out = capsys.readouterr().out
+    assert "word word" in out and "menu" not in out
