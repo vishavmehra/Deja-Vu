@@ -149,7 +149,7 @@ BENCH_STRESS_MEMORY_BUDGET_MB = 1536  # tagger process memory budget (performanc
 BENCH_STRESS_MAX_EDGE_ROWS = 864  # edge rows per family (performance.md 2.3)
 
 # --- Collector (tools/collect.py, gold-set and hard-negative candidates) ---
-COLLECT_MAX_ITEMS = 100  # most records one run may write
+COLLECT_MAX_ITEMS = 2000  # most records one run may write
 COLLECT_MIN_INTERVAL_S = 2.0  # least time between two requests to one host
 COLLECT_TIMEOUT_S = 60.0  # one HTTP request
 COLLECT_MAX_BYTES = 50 * 1024 * 1024  # largest response read into memory
@@ -158,3 +158,64 @@ COLLECT_MIN_DIGITS = 7  # a digit run this long is redacted (phone, account, car
 COLLECT_MAX_STEP_CHARS = 300  # longest paraphrased step: a summary, never a copied article
 COLLECT_MAX_QUOTE_WORDS = 25  # longest direct quote kept from a news page
 COLLECT_MAX_PAGE_CHARS = 4200  # most page text shown to the reader; never saved
+
+# --- Offline evaluation on reconstructed real cases (bench/cases.py) ---
+BENCH_CASES_SEED = 7  # bootstrap seed; resamples and level are BOOTSTRAP_SAMPLES and CI_LEVEL
+# Probability a suggested label is given to the script model: all count as present (> TAG_MIN);
+# a step's chain move is the most confident one, ties in taxonomy order.
+BENCH_CASES_CONFIDENCE_PROB = {"high": 0.9, "medium": 0.7, "low": 0.6}
+# Near-duplicate rule for the grouped hold-out: same family and city, incident dates this
+# close, and this share of the smaller case's move set found in the other.
+BENCH_CASES_NEAR_DAYS = 14
+BENCH_CASES_NEAR_OVERLAP = 0.6
+BENCH_CASES_OPENING_STEPS = 2  # first steps of a case scored as its opening
+BENCH_CASES_ENDING_STEPS = 2  # last steps of a case scored as its ending
+BENCH_CASES_MAX_PREFIX = 8  # longest prefix in the family-by-prefix table
+BENCH_CASES_MIN_CALLS = 10  # fewer calls than this: "descriptive only", no interval
+BENCH_CASES_WITHOUT_CALL = "col-46d9ce0ad64f"  # the long call; verbatim figure also without it
+
+# --- Synthetic turn generator (tools/gen_turns.py, tagger training data) ---
+GEN_PER_CELL = 120  # accepted lines per move per language (dataset judge, round 2)
+GEN_NONE_PER_LANG = 150  # accepted lines with no move, per language
+GEN_GENUINE_PER_LANG = 150  # accepted genuine look-alike messages, per language
+GEN_HELDOUT_PER_CELL = 12  # cell size for the held-out writer (extra synthetic test only)
+GEN_LINES_PER_CALL = 3  # varied lines asked for per brief, language and writer
+GEN_WORKERS = 8  # parallel model calls
+GEN_MAX_COST_USD = 6.0  # default cap per provider for the whole task
+GEN_OVERLAP_WORDS = 8  # a shared run this long with any real text rejects a line
+GEN_NEAR_DUP_JACCARD = 0.8  # word-set overlap at which two lines count as the same
+GEN_LENGTH_PERCENTILES = (5, 95)  # of real sender-turn length, per channel
+GEN_LENGTH_FALLBACK = (10, 300)  # characters, when no real turns of a channel exist
+GEN_DEVANAGARI_SHARE = 0.6  # least Devanagari share of the letters in a Hindi line
+GEN_CALIB_SHARE = 0.1  # of briefs, for tagger calibration
+GEN_EVAL_SHARE = 0.1  # of briefs, generated dev part (never reported as accuracy)
+# US dollars per million tokens (input, output). Claude: claude-api skill, cached 2026-12-10.
+# Nebius: scratch/model_compare.py, 2026-12-26.
+GEN_PRICES_PER_MTOK = {
+    "claude-haiku-5-5": (0.10, 0.50),
+    "openai/gpt-oss-120b": (0.15, 0.60),
+    "zai-org/GLM-5.4": (1.40, 4.40),
+}
+
+# --- Response-dependence pilot (tools/pilot_response.py, evaluation only) ---
+PILOT_SEED = 7
+PILOT_CHATS = 5
+PILOT_MIN_SCAMMER_TURNS = 60  # a chat needs this many to be sampled
+PILOT_COMMON_CHATS = 5  # a word lower-case in this many chats is not treated as a name
+PILOT_SAMPLE_TURNS = 40  # turns per chat checked for capitalised words after redaction
+PILOT_CONTEXT_TURNS = 2  # turns before the labelled one shown to the labeller
+PILOT_BATCH = 10  # turns per model call
+PILOT_MIN_STRIDE = 4  # least distance between two turns of one call, so blindness holds
+PILOT_MAX_CHARS = 600  # of one turn in a prompt
+PILOT_ROUNDS = 2  # a second round asks again for turns with no label
+PILOT_WORKERS = 6  # parallel model calls
+PILOT_MAX_USD_NEBIUS = 3.0
+PILOT_MAX_USD_ANTHROPIC = 3.0
+PILOT_STOP_SHARE = 0.6  # judge: stop if rapport is over this share of turns with a move
+PILOT_CLAUDE_MODEL_FOR_BLANK = "claude-haiku-5-5"  # ANTHROPIC_MODEL is blank
+# US dollars per million tokens (input, output): as GEN_PRICES_PER_MTOK, plus the Qwen
+# price from scratch/model_compare.py, 2026-12-26.
+PILOT_PRICES_PER_MTOK = {
+    "claude-haiku-5-5": (0.10, 0.50),
+    "Qwen/Qwen3-30B-A3B-Instruct-2507": (0.10, 0.30),
+}
