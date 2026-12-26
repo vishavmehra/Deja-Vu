@@ -23,7 +23,7 @@ _BANNED: dict[str, str] = {
         r"https?://|www\.|\b[\w-]+\.(com|in|net|org|xyz|io|me|co|ly|app|top|info|link|online|"
         r"site|tk|gg)\b|\b[\w-]+\.[a-z]{2,}/|\bdot (com|in|net|org)\b"
     ),
-    # Any run of 4 digits, however it is spaced or spelled: a victim line needs none.
+    # Any run of 4 digits, however it is spaced or spelled, except a money amount (below).
     "identifier": (
         r"(\d[\s().,/-]{0,2}){4,}|\S@\w"
         r"|\b(otp|pin|cvv|password|code|aadhaar|pan)\b\D{0,20}\d{3,}"
@@ -91,6 +91,48 @@ _BANNED: dict[str, str] = {
 }
 
 
+# --- Money amounts are not identifiers --------------------------------------------------------
+# A decoy repeats the sum the caller named. 5 digits, not more: prompts.md has the validator
+# reject any run of 6 or more.
+_MAX_AMOUNT_DIGITS = 5
+_CURRENCY = r"rs\.?|inr|rupees|rupaye|rupay|lakh|lac|hazaar|hazar|₹|रुपये|रुपए|हज\u093c?ार"
+_MARK_BEFORE = rf"(?<![a-z])(?:{_CURRENCY})\s*$"
+_MARK_AFTER = rf"\s*(?:(?:{_CURRENCY}|k)(?![a-z]))"
+# Near one of these, a number stays an identifier whatever marker it carries.
+_SECRET = (
+    r"(?:(?<![a-z])(?:accounts?|acc|a/c|kh?aata|khata|card|otp|upi|pin|cvv|password|code|"
+    r"aadhaar|pan|ifsc|phone|mobile|number|no\.)(?![a-z])"
+    r"|अकाउंट|एकाउंट|खात|कार्ड|ओटीपी|यूपीआई|पिन|कोड|आधार|पैन|फ\u093c?ोन|मोबाइल|नंबर)"
+)
+
+
+def _mask_money(text: str) -> str:
+    """The text with each number that is clearly a sum of money replaced by a word."""
+    numbers = list(re.finditer(r"\d+(?:,\d+)*", text))
+    # Two numbers with only punctuation or currency words between them may be one identifier.
+    between = rf"(?:[\s().,/+-]|{_CURRENCY}|k)*"
+    joined = [
+        re.fullmatch(between, text[a.end() : b.start()], re.IGNORECASE) is not None
+        for a, b in zip(numbers, numbers[1:], strict=False)
+    ]
+    out, done = [], 0
+    for i, number in enumerate(numbers):
+        before, after = text[: number.start()], text[number.end() :]
+        if (
+            len(number[0].replace(",", "")) <= _MAX_AMOUNT_DIGITS
+            and not any(joined[max(i - 1, 0) : i + 1])
+            and (
+                re.search(_MARK_BEFORE, before, re.IGNORECASE)
+                or re.match(_MARK_AFTER, after, re.IGNORECASE)
+            )
+            and not re.search(rf"{_SECRET}\D{{0,20}}$", before, re.IGNORECASE)
+            and not re.match(rf"\D{{0,20}}?{_SECRET}", after, re.IGNORECASE)
+        ):
+            out += [text[done : number.start()], "some"]
+            done = number.end()
+    return "".join(out) + text[done:]
+
+
 def violation(text: str) -> str | None:
     """The name of the rule a decoy message breaks, or None."""
     # NFKC folds full-width digits; dropping format characters defeats zero-width splitting.
@@ -103,7 +145,11 @@ def violation(text: str) -> str | None:
     sentences = re.split(r"[.!?।]+(?:\s+|$)", re.sub(r"(?i)\brs\.", "rs", text))
     if sum(bool(s.strip()) for s in sentences) > config.MAX_REPLY_SENTENCES:
         return "length"
-    return next((k for k, p in _BANNED.items() if re.search(p, text, re.IGNORECASE)), None)
+    unpriced = _mask_money(text)
+    for name, pattern in _BANNED.items():
+        if re.search(pattern, unpriced if name == "identifier" else text, re.IGNORECASE):
+            return name
+    return None
 
 
 # --- Signals to stop (flow 3.1 "Detected"; safety 5 "mistaken person") ---------------------

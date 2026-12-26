@@ -114,7 +114,7 @@ def plan(seed: int, runs: int = config.BENCH_STRESS_RUNS) -> list[Check]:
     return checks
 
 
-def _submit(store: Any, text: str, check_id: str, tagger: Any) -> Outcome:
+def _submit(store: Any, check: Check, check_id: str, tagger: Any) -> Outcome:
     """One check as `POST /check` runs it, timed up to the reply."""
     start = time.perf_counter()
     try:
@@ -124,7 +124,14 @@ def _submit(store: Any, text: str, check_id: str, tagger: Any) -> Outcome:
             except Exception as error:
                 checker.trace_degraded(store, check_id, type(error).__name__, False, None)
                 raise
-            reply, _ = checker.check(text, LANG, store, check_id=check_id, tagger=tagger)
+            reply, _ = checker.check(
+                check.text,
+                LANG,
+                store,
+                check_id=check_id,
+                tagger=tagger,
+                order_known=check.order_known,
+            )
     except Exception as error:  # the type only: a message could quote the text
         print(f"stress: {check_id} {type(error).__name__}")
         reply = replies.reply("no_match", None, [], LANG, False)
@@ -199,14 +206,14 @@ def run_stress(
 
             def one(i: int, together: threading.Barrier = together) -> Outcome:
                 together.wait()
-                return _submit(wrapped[i], checks[i].text, ids[i], tagger)
+                return _submit(wrapped[i], checks[i], ids[i], tagger)
 
             outcomes += pool.map(one, range(first, first + config.BENCH_STRESS_CONCURRENT_CHECKS))
             store.flush()  # after the replies, as the API does; not safe to run twice at once
 
     injected = [i for i, c in enumerate(checks) if c.fault]
     for i in injected:  # the retry: the same check id again, without the fault
-        _submit(store, checks[i].text, ids[i], tagger)
+        _submit(store, checks[i], ids[i], tagger)
     store.flush()
 
     traces = store.list_traces(prefix=f"{run_id}-")

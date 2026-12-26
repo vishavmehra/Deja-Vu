@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 # VERIFY IN MEKO: max search `limit` (config.MEKO_SEARCH_LIMIT)
 # `search` is only used by the check path. All its calls share one deadline,
 # config.CHECK_STORE_BUDGET_S.
+_KB = "knowledge_base"
 PROMOTE_REFUSED = {"datapack_access_denied", "read_only_access", "403"}
 
 
@@ -153,7 +154,8 @@ class LiveMemory(LiveTables):
     def search(
         self, query: str, datapack: str | None = None, agent_id: str | None = None
     ) -> list[SearchHit]:
-        """One metered context search per datapack searched (default: the family packs).
+        """One metered context search per datapack searched (default: the family packs), and a
+        metered knowledge search for each whose knowledge bucket comes back empty.
         `datapack` is a name (ops, a family id) or a datapack id. Raises `MekoError` after
         `config.CHECK_STORE_BUDGET_S`, without retrying."""
         # `search` is the check path's lookup, unless the caller says otherwise
@@ -197,7 +199,9 @@ class LiveMemory(LiveTables):
                 pack, self._anchor(pack), query, agent_id, config.MEKO_SEARCH_LIMIT
             )
             results = reply["results"]
-            # VERIFY IN MEKO: U-02, `match_quality` values, `agent_hint`, `token_savings`
+            # Confirmed by live call 2026-12-26: `match_quality` ("low" seen), a string
+            # `agent_hint`, an object `token_savings`.
+            # VERIFY IN MEKO: U-02, the other match_quality values
             meta.append(
                 SearchMeta(
                     pack,
@@ -206,10 +210,16 @@ class LiveMemory(LiveTables):
                     reply.get("token_savings"),
                 )
             )
+            # Confirmed by live call 2026-12-26: context_search's `knowledge_base` bucket was
+            # empty (hint: "some sources failed or were not searched") for a promoted memory
+            # that knowledgebase_search returned. Promoted = shared, so it must be asked too.
+            knowledge = results.get("knowledge_base") or self.client.search_knowledge(
+                pack, self._anchor(pack), query, agent_id, config.MEKO_SEARCH_LIMIT
+            )
             with self._lock:
                 by_memory = {m: o for o, m in self._memory_ids.items()}
-                for bucket in ("memory", "knowledge_base"):
-                    for row in results.get(bucket) or []:
+                for bucket, rows in (("memory", results.get("memory")), (_KB, knowledge)):
+                    for row in rows or []:
                         hit = self._hit(bucket, row, by_memory, agent_id)
                         if hit and (hit.ref_id not in hits or hit.score > hits[hit.ref_id].score):
                             hits[hit.ref_id] = hit
@@ -224,7 +234,10 @@ class LiveMemory(LiveTables):
             text, score = row.get("memory", ""), float(row.get("score") or 0.0)
             memory_id = row.get("id")
         else:
-            # VERIFY IN MEKO: KB `distance` is a cosine distance (lower is closer)
+            # Confirmed by live call 2026-12-26: a promoted memory's row has `chunk_text` and
+            # `metadata_filters` {source: "memory", agent_id, memory_id}
+            # VERIFY IN MEKO: `distance` is a cosine distance (lower is closer). A hybrid match
+            # was seen with distance 1.002 and rerank_score 0.997
             text, score = row.get("chunk_text", ""), 1.0 - float(row.get("distance", 1.0))
             memory_id = (row.get("metadata_filters") or {}).get("memory_id")
         if text.startswith('{"dv_table"'):

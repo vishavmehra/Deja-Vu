@@ -84,6 +84,55 @@ def test_guard_safety5_rule4_no_identifier_or_link_leaves_the_decoy(text):
     assert all(guard.violation(said) is None for said in decoy_turns(store))
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Rs 5000 for what?",
+        "Rs. 5000 is too much for me.",
+        "Why 20000 rupaye?",
+        "₹15,000 is a lot.",
+        "INR 45000, are you sure?",
+        "5000 rupees kyun?",
+        "रुपये 5000 क्यों?",
+        "२०००० रुपए किस लिए?",
+        "50 हज़ार या 5000 रुपये?",
+        "Is it 2000k?",
+    ],
+)
+def test_a_money_amount_is_not_an_identifier(text):
+    assert guard.violation(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I have 4821 here.",
+        "Rs 9876543210 kya hai?",
+        "9876543210 rupees?",
+        "₹12345678 is too much.",
+        "Rs 150000 is too much.",  # 6 digits: prompts.md rejects runs of 6 or more
+        "Rs 98765 43210",
+        "Rs 9876 54",
+        "Rs 98765 Rs 43210",
+        "98765 rupees 43210",
+        "Account 5000 rupees",
+        "A/C Rs 45000",
+        "Mera khata 45000 rupaye wala",
+        "OTP ₹4821 hai.",
+        "Rs 4821 is the OTP.",
+        "My card is Rs 4111",
+        "UPI 45000 rs",
+        "मेरा खाता ₹45000",
+        "ओटीपी 4821 रुपये",
+        "Mera number 98765 hai, rs",
+        "I have cars 4821.",
+        "4821 kilometres.",
+    ],
+)
+def test_a_number_that_is_not_clearly_money_is_still_an_identifier(text):
+    assert guard.violation(text) == "identifier"
+
+
 def test_decoy_offline_lines_hold_no_digits_links_or_handles():  # safety 5 rule 4
     tables = [*guard._LINES.values(), guard._COMPLY_AT_PAYMENT]
     for line in (x for table in tables for group in table.values() for x in group):

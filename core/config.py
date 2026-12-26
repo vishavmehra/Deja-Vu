@@ -34,7 +34,7 @@ CONSOLE_KEY_FAILS_PER_MINUTE = 10  # wrong console keys per client before lockou
 
 # --- Corroboration, influence and entities (section 4) ---
 CORROBORATION_MIN = 2  # independent decoys needed to promote
-MAX_INFLUENCE = 10  # promotions per scammer identity per day
+MAX_INFLUENCE = 10  # sessions per scammer identity per day
 PROV_MIN_DECOYS = 2  # provisional tier: decoys that saw the entity
 PROV_MIN_NUMBERS = 2  # provisional tier: distinct scammer numbers
 PROV_WINDOW_HOURS = 6  # provisional tier: time window
@@ -95,6 +95,8 @@ LLM_MAX_RETRIES = 4  # retries after a rate limit or transient server error
 LLM_BACKOFF_SECONDS = 2.0  # first retry wait; doubles each time
 LLM_MAX_WAIT_SECONDS = 60.0  # longest retry wait, also applied to a server's Retry-After
 LLM_TIMEOUT_SECONDS = 60.0  # HTTP timeout of one provider request
+LLM_MAX_TOKENS = 2048  # output cap where the provider requires one; covers thinking and the reply
+LLM_EFFORT = "low"  # thinking depth on Claude: every reply here is a short JSON object
 
 # --- Tagger (training, sentence splitting, language detection) ---
 TAGGER_HEAD_ALPHA = 0.1  # regularisation strength of each logistic unit; initial, untuned
@@ -135,3 +137,11 @@ BENCH_STRESS_BACKGROUND_DECOYS = 6  # decoys of the learning round running besid
 BENCH_STRESS_INJECTED_TIMEOUT_S = CHECK_STORE_BUDGET_S
 BENCH_STRESS_MEMORY_BUDGET_MB = 1536  # tagger process memory budget (performance.md 2.3)
 BENCH_STRESS_MAX_EDGE_ROWS = 864  # edge rows per family (performance.md 2.3)
+
+# --- Collector (tools/collect.py, gold-set and hard-negative candidates) ---
+COLLECT_MAX_ITEMS = 100  # most records one run may write
+COLLECT_MIN_INTERVAL_S = 2.0  # least time between two requests to one host
+COLLECT_TIMEOUT_S = 60.0  # one HTTP request
+COLLECT_MAX_BYTES = 50 * 1024 * 1024  # largest response read into memory
+COLLECT_REDDIT_PAGE = 100  # posts per listing request (the API's documented maximum)
+COLLECT_MIN_DIGITS = 7  # a digit run this long is redacted (phone, account, card)

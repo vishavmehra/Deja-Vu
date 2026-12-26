@@ -41,7 +41,7 @@ def test_at_01_conversation_holds_both_speakers(store: FakeStore, scripts: Path)
 
 
 class TestLive:
-    """AT-01 in Meko itself. Point MEKO_DATAPACK_* at throwaway datapacks."""
+    """AT-01 in Meko itself, on packs listed in DV_LIVE_TEST_DATAPACKS."""
 
     pytestmark = live(*live_llm_vars())
 

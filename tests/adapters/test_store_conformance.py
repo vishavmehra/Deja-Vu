@@ -45,6 +45,7 @@ class KnowledgeServer(Server):
             for (pack, h), text in self.documents.items()
             if pack == datapack_id
         ]
+        rows += super().knowledgebase_search(datapack_id, **args)["results"]  # promoted
         return {"results": rows, "count": len(rows)}
 
     def context_search(self, datapack_id, **args):

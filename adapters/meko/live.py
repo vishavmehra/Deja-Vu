@@ -1,4 +1,4 @@
-"""The live Meko store (technical-doc section 7). Not yet verified against a real account.
+"""The live Meko store (technical-doc section 7).
 
 Privacy (U-01): Meko's private memory is per ACCOUNT, not per agent. All our agents share one
 key, so Meko itself does not hide one decoy's private memory from another. The per-decoy
@@ -49,6 +49,10 @@ log = logging.getLogger(__name__)
 # VERIFY IN MEKO: the file types the knowledge base accepts
 UPLOAD_TYPES = {"pdf", "txt", "text", "md", "json", "csv", "xml", "html", "htm"}
 SESSION_TITLE = "dv-session "
+# Confirmed by live call 2026-12-26: a turn `output` that is valid JSON comes back as a parsed
+# object, with some integers above 2**53 turned into strings and 1.0 into 1. A prefix that is not
+# JSON keeps it a string.
+SESSION_MARK = "dv-json "
 EVIDENCE_PREFIX = "evidence_"  # artifact names written by the tracer
 
 
@@ -144,7 +148,8 @@ class LiveStore(LiveMemory, Store):
         # One turn for the whole session (turns are quota limited). The transcript sits in the
         # reply side, because Meko extracts memories from the input side.
         # VERIFY IN MEKO: size limit of one turn; nothing is extracted from the output side
-        body = dumps({"dv_session": SCHEMA_VERSION, "seq": seq, "session": to_dict(session)})
+        record = {"dv_session": SCHEMA_VERSION, "seq": seq, "session": to_dict(session)}
+        body = SESSION_MARK + dumps(record)
         self.client.add_turn(
             pack, conversation, agent_id, f"decoy session {session.session_id}", body, key
         )
@@ -163,8 +168,10 @@ class LiveStore(LiveMemory, Store):
                 conversation = row.get("id") or row["conversation_id"]
                 turns = self.client.turns(pack, conversation, row.get("agent_id"))
                 if not turns:
-                    continue  # created, but the turn was never saved
-                body = json.loads(turns[0]["output"])
+                    continue  # no turn (yet): the next refresh reads it
+                body = turns[0]["output"]
+                if isinstance(body, str):  # else: saved without the mark, parsed by Meko
+                    body = json.loads(body.removeprefix(SESSION_MARK))
                 check_schema_version(body["dv_session"])
                 check_schema_version(body["session"]["schema_version"])
                 try:
@@ -172,7 +179,7 @@ class LiveStore(LiveMemory, Store):
                 except ValueError:
                     self._skip("session", sid)
                     continue
-                self._sessions.setdefault(session.session_id, (body["seq"], session))
+                self._sessions.setdefault(session.session_id, (int(body["seq"]), session))
         self._sessions_loaded = True
 
     def get_conversation(self, session_id: str) -> Session | None:
@@ -238,7 +245,7 @@ class LiveStore(LiveMemory, Store):
         # evidence holds payout values: it lives with the entities (env.template section 2.4)
         pack = self._pack("intel" if name.startswith(EVIDENCE_PREFIX) else "ops")
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        # VERIFY IN MEKO: content_hash is the SHA-256 of the bytes
+        # Confirmed by live call 2026-12-26: content_hash is the SHA-256 of the bytes
         stored = self.client.put_artifact(pack, self._anchor(pack), agent_id, name, data, mime)
         self._artifacts[stored] = bytes(data)
         return stored

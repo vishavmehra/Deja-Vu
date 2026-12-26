@@ -1,6 +1,7 @@
 """docs/testing.md sections 1 and 7: one learning round against live Meko and a real model.
 
-Writes invented toy chats: point MEKO_DATAPACK_* at throwaway datapacks. The private then
+Writes invented toy chats: point MEKO_DATAPACK_* at packs in
+DV_LIVE_TEST_DATAPACKS. The private then
 promote, search, table, artifact and trace rows of section 7 are adapter tests and belong
 in tests/integration/.
 """

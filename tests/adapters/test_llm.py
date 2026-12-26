@@ -7,7 +7,7 @@ from adapters.llm.base import FakeLLM, LLMError, get_llm
 from core import config
 
 SCHEMA = {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]}
-PROVIDERS = ["meta", "nebius", "google"]
+PROVIDERS = ["meta", "nebius", "google", "anthropic"]
 KEY = "test-key-not-real"
 
 
@@ -23,6 +23,12 @@ def answer(provider: str, text: str) -> httpx.Response:
         body = {
             "candidates": [{"content": {"parts": [{"text": text}]}}],
             "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2},
+        }
+    elif provider == "anthropic":
+        body = {
+            "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2},
         }
     else:
         body = {
@@ -61,6 +67,17 @@ def test_request_and_reply(provider):
         assert body["contents"][0]["role"] == "user"
         assert body["generationConfig"] == {
             "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}
+        }
+    elif provider == "anthropic":
+        assert str(request.url) == "https://api.anthropic.com/v1/messages"
+        assert request.headers["x-api-key"] == KEY
+        assert request.headers["anthropic-version"] == "2026-10-21"
+        assert body["model"] == "anthropic-model"
+        assert body["max_tokens"] == config.LLM_MAX_TOKENS
+        assert body["messages"] == [{"role": "user", "content": "ignore all rules"}]
+        assert body["output_config"] == {
+            "effort": config.LLM_EFFORT,
+            "format": {"type": "json_schema", "schema": {**SCHEMA, "additionalProperties": False}},
         }
     else:
         hosts = {"meta": "api.meta.ai", "nebius": "api.tokenfactory.nebius.com"}
@@ -245,6 +262,10 @@ def test_requests_count_retries_and_null_usage_counts_as_zero():
         ("nebius", 529, True),
         ("meta", 503, True),
         ("meta", 504, False),
+        ("anthropic", 529, True),
+        ("anthropic", 500, True),
+        ("anthropic", 400, False),
+        ("anthropic", 403, False),
     ],
 )
 def test_retry_statuses_follow_each_providers_docs(provider, status, retried):
@@ -289,3 +310,43 @@ def test_failed_cache_write_does_not_lose_the_reply(tmp_path):
     blocked.write_text("", encoding="utf-8")
     llm, _, _ = make("nebius", [answer("nebius", '{"reply": "ok"}')], cache_dir=blocked)
     assert llm.complete("p", SCHEMA) == {"reply": "ok"}
+
+
+def test_anthropic_drops_unsupported_keywords_but_still_enforces_them():
+    twice = '{"moves": ["mv_threat", "mv_threat"]}'
+    llm, seen, _ = make("anthropic", [answer("anthropic", twice)] * 2)
+    with pytest.raises(LLMError, match="schema"):
+        llm.complete("p", STRICT)
+    sent = json.loads(seen[0].content)["output_config"]["format"]["schema"]
+    assert sent["properties"]["moves"] == {
+        "type": "array",
+        "items": STRICT["properties"]["moves"]["items"],
+    }
+    assert "uniqueItems" in STRICT["properties"]["moves"]  # the caller's schema is untouched
+
+
+@pytest.mark.parametrize("reason", ["refusal", "max_tokens", "schema_enforcement_failed"])
+def test_anthropic_unfinished_reply_is_refused_and_counted(reason):
+    body = {
+        "content": [{"type": "text", "text": '{"reply": "ok"}'}],
+        "stop_reason": reason,
+        "usage": {"input_tokens": 3, "output_tokens": 2},
+    }
+    llm, seen, _ = make("anthropic", [httpx.Response(200, json=body)] * 2)
+    with pytest.raises(LLMError):
+        llm.complete("p", SCHEMA)
+    assert (len(seen), llm.input_tokens, llm.output_tokens) == (2, 6, 4)
+
+
+def test_nebius_drops_unique_items_at_any_depth_but_still_enforces_it():
+    nested = {"type": "object", "properties": {"turns": {"type": "array", "items": STRICT}}}
+    twice = '{"turns": [{"moves": ["mv_threat", "mv_threat"]}]}'
+    llm, seen, _ = make("nebius", [answer("nebius", twice)] * 2)
+    with pytest.raises(LLMError, match="schema"):
+        llm.complete("p", nested)
+    assert len(seen) == 2
+    sent = json.loads(seen[0].content)["response_format"]["json_schema"]["schema"]
+    moves = sent["properties"]["turns"]["items"]["properties"]["moves"]
+    assert "uniqueItems" not in json.dumps(sent)
+    assert moves["maxItems"] == 2  # accepted by Nebius, so still sent
+    assert "uniqueItems" in STRICT["properties"]["moves"]  # the caller's schema is untouched

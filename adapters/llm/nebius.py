@@ -3,6 +3,18 @@
 from adapters.llm.base import ChatCompletionsLLM
 
 
+def _portable(schema: dict) -> dict:
+    """The schema without the keyword Nebius rejects. LLM._check still enforces it."""
+    # Confirmed by live call 2026-12-26 (Qwen/Qwen3-30B-A3B-Instruct-2507): `uniqueItems`
+    # gives HTTP 400 "Unimplemented keys"; `maxItems` is accepted, so it is still sent.
+    out = {key: value for key, value in schema.items() if key != "uniqueItems"}
+    if "properties" in out:
+        out["properties"] = {k: _portable(v) for k, v in out["properties"].items()}
+    if "items" in out:
+        out["items"] = _portable(out["items"])
+    return out
+
+
 class NebiusLLM(ChatCompletionsLLM):
     provider = "nebius"
     # Confirmed against
@@ -15,3 +27,6 @@ class NebiusLLM(ChatCompletionsLLM):
     # VERIFY: the chosen NEBIUS_MODEL supports json_schema output (look for "JSON mode"
     # on its model card; the reference's field description also contradicts its own enum)
     # VERIFY: free credit on the owner's account: no free tier is documented (B-06)
+
+    def _request(self, prompt: str, schema: dict, key: str) -> tuple[str, dict, dict]:
+        return super()._request(prompt, _portable(schema), key)

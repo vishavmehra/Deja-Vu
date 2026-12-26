@@ -1,13 +1,16 @@
 """Opt-in, live Meko: `pytest -m integration` (docs/testing.md section 7). Skipped without keys.
 
 Never the fake adapter. Uses lifetime quota and leaves records behind (nothing can be deleted
-through the store): every MEKO_DATAPACK_* that is set must name a throwaway datapack
-`dv-test-<date>`, or the tests skip. Run with `-s` to see each test's call count.
+through the store): every MEKO_DATAPACK_* that is set must be listed in
+DV_LIVE_TEST_DATAPACKS (tests/live_guard.py), or the tests skip. Run with `-s` to see each
+test's call count.
 """
 
+import hashlib
 import os
+import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,8 @@ from adapters.meko.records import EdgeRow
 from adapters.meko.store import LiveStore
 from core.types import SCHEMA_VERSION, Observation, Session, Turn
 from orchestrate.runner import run_rounds
+from tests.acceptance._support import live_llm_vars
+from tests.live_guard import refusal
 
 # public fakes (D-53); no test reads sim/scripts
 SCRIPTS = Path(__file__).resolve().parents[2] / "sim" / "sample_scripts"
@@ -24,27 +29,12 @@ NEEDED = ("MEKO_API_KEY", "MEKO_DATAPACK_OPS", "MEKO_DATAPACK_INTEL")  # every l
 MISSING = [name for name in NEEDED if not os.environ.get(name)]
 
 
-def not_throwaway(env: Mapping[str, str]) -> list[str]:
-    """Set datapack variables (family and negatives too) that do not name a `dv-test-` pack."""
-    # VERIFY IN MEKO: U-05, the variable holds the datapack name; if it holds an opaque id,
-    # this guard always skips and needs a name lookup
-    return sorted(
-        name
-        for name, value in env.items()
-        if name.startswith("MEKO_DATAPACK_")
-        and value.strip()
-        and not value.strip().startswith("dv-test-")
-    )
-
-
-REAL = not_throwaway(os.environ)
+REFUSED = refusal(os.environ)
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(bool(MISSING), reason=f"needs live Meko: {', '.join(MISSING)} not set"),
-    pytest.mark.skipif(
-        bool(REAL), reason=f"refused: not a dv-test-<date> datapack: {', '.join(REAL)}"
-    ),
+    pytest.mark.skipif(bool(REFUSED), reason=REFUSED),
 ]
 
 
@@ -93,8 +83,15 @@ def test_conversation_round_trip(connect):
     )
     with connect() as store:
         store.save_conversation(session, "decoy_01")
-    fresh = connect()
-    assert fresh.get_conversation(session.session_id) == session
+    started = time.monotonic()
+    for _ in range(20):  # Meko writes a turn in the background; 19 to 35 s were seen
+        fresh = connect()
+        read = fresh.get_conversation(session.session_id)
+        if read is not None:
+            break
+        time.sleep(3)
+    print(f"turn visible after {time.monotonic() - started:.1f}s")
+    assert read == session
     assert session.session_id in {s.session_id for s in fresh.list_conversations()}
 
 
@@ -114,20 +111,30 @@ def test_private_then_promote(connect):
     query = f"fam_{marker} transition mv_isolate mv_handoff rc_refuse"
     with connect() as writer:
         writer.add_private(obs, "decoy_01")
-    before = connect().search(query, datapack="ops", agent_id="decoy_02")
+    reader = connect()
+    reader.warm()  # as a server does: the first full load does not fit the check budget
+    before = reader.search(query, datapack="ops", agent_id="decoy_02")
     assert obs.obs_id not in {hit.ref_id for hit in before}
 
     with connect() as verifier:
         (shared_id,) = verifier.promote([obs.obs_id], "verifier")
     other = connect()
+    other.warm()
     assert shared_id in {o.obs_id for o in other.list_observations(status="shared")}
-    after = other.search(query, datapack="ops", agent_id="decoy_02")
+    started = time.monotonic()
+    for _ in range(5):  # a promoted memory is indexed in the background
+        after = other.search(query, datapack="ops", agent_id="decoy_02")
+        if shared_id in {hit.ref_id for hit in after}:
+            break
+        time.sleep(3)
+    print(f"promoted memory found after {time.monotonic() - started:.1f}s")
     assert shared_id in {hit.ref_id for hit in after}
 
 
 def test_search_with_no_answer(connect):
     """Shape of a low-relevance result (U-02). Run with `-s` and record the band."""
     store = connect()
+    store.warm()
     hits = store.search(f"{_id()} zzqx unrelated gardening question", datapack="ops")
     assert isinstance(hits, list)
     (meta,) = store.last_search
@@ -148,6 +155,7 @@ def test_artifact_round_trip(connect):
     data = _id().encode()
     with connect() as store:
         digest = store.put_artifact(data, "itest.txt", "librarian")
+    assert digest == hashlib.sha256(data).hexdigest()
     assert connect().get_artifact(digest) == data
 
 
@@ -162,8 +170,8 @@ def test_trace_presence(connect):
 
 
 @pytest.mark.skipif(
-    not (os.environ.get("LLM_PROVIDER") and os.environ.get("DV_ENTITY_SALT") and SCRIPTS.is_dir()),
-    reason="LLM_PROVIDER, DV_ENTITY_SALT and sim/sample_scripts are needed",
+    not (all(os.environ.get(name) for name in live_llm_vars()) and SCRIPTS.is_dir()),
+    reason="LLM_PROVIDER, its key and model, DV_ENTITY_SALT and sim/sample_scripts are needed",
 )
 def test_one_learning_round_against_live_meko(connect):
     """technical-doc section 10. Two decoys, to spend as little quota as possible."""

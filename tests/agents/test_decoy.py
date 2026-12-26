@@ -314,7 +314,8 @@ class StrictLLM(FakeLLM):
     _check = LLM._check
 
 
-@pytest.mark.parametrize("good_replies", [0, 1])
+# Judge verdict Q3: the [1] case is gone; a later bad reply now takes the canned line (next test).
+@pytest.mark.parametrize("good_replies", [0])
 def test_reply_failing_the_schema_twice_ends_as_timeout(good_replies):  # D-43
     replies = iter(["No, I will not."] * good_replies)
     llm = StrictLLM(lambda p, s: {"reply": next(replies, 5), "consistent_reason": "-"})
@@ -323,6 +324,27 @@ def test_reply_failing_the_schema_twice_ends_as_timeout(good_replies):  # D-43
     assert session.ended == "timeout"
     assert len(session.turns) == 1 + 2 * good_replies
     assert len(llm.prompts) == good_replies + 2  # the adapter retried once, then gave up
+
+
+def test_later_reply_failing_the_schema_uses_the_canned_line():  # judge verdict Q3
+    replies = iter(["No, I will not."])
+    llm = StrictLLM(lambda p, s: {"reply": next(replies, 5), "consistent_reason": "-"})
+    store = make_store("rc_refuse")
+    session_id = play(store, llm=llm)
+    first, *later = said(store, session_id)
+    assert first == "No, I will not."
+    assert len(later) == 2 and set(later) <= set(guard._LINES["rc_refuse"]["en"])
+    assert store.get_conversation(session_id).ended == "payment_reached"
+    assert store.read_trace(f"decoy:{session_id}").payload["rejected_drafts"] == ["schema"] * 2
+    assert len(llm.prompts) == 5  # the adapter's one retry per turn, no further model call
+
+
+def test_prompt_states_the_guards_length_limits(monkeypatch):
+    monkeypatch.setattr(config, "MAX_REPLY_SENTENCES", 3)
+    monkeypatch.setattr(config, "MAX_REPLY_CHARS", 250)
+    llm = FakeLLM(responder("No, I will not."))
+    play(make_store(), llm=llm)
+    assert "HARD LIMIT: at most 3 sentences and 250 characters" in llm.prompts[0]
 
 
 def test_each_model_call_is_logged_with_the_prompt_id(caplog):

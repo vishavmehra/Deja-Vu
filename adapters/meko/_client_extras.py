@@ -1,7 +1,8 @@
 """The rest of `MekoClient`: knowledge base, self-learning, datapacks, artifacts, REST trace.
 
 Mixed into `MekoClient` (client.py), which supplies `call`, `rest` and `_scoped`. Same rule as
-there: from the public docs only (`scratch/meko-reference.md`), nothing run against live Meko.
+there: from the public docs (`scratch/meko-reference.md`); unless a comment says "Confirmed by
+live call", a behaviour is unverified.
 """
 
 from __future__ import annotations
@@ -65,8 +66,7 @@ class ClientExtras(Transport):
     def put_artifact(
         self, pack: str, conversation_id: str, agent_id: str, name: str, data: bytes, mime: str
     ) -> str:
-        # VERIFY IN MEKO: artifact_put takes filename, content_base64, content_type,
-        # conversation_id, datapack_id, agent_id, and replies with `content_hash`
+        # Confirmed by live call 2026-12-26: these parameters, and the reply has `content_hash`
         reply = self.call(
             "artifact_put",
             {

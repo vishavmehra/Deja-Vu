@@ -9,7 +9,6 @@ import pytest
 
 from adapters.meko.store import LiveStore
 from tests.acceptance._support import ROOT, live
-from tests.integration.test_meko_live import not_throwaway
 
 ENTRY_POINTS = {
     "api": [
@@ -47,13 +46,7 @@ def test_at_11_fake_is_refused_outside_tests(name: str) -> None:
 
 
 class TestLive:
-    REAL = not_throwaway(os.environ)
-    pytestmark = [
-        *live(),
-        pytest.mark.skipif(
-            bool(REAL), reason=f"refused: not a dv-test-<date> datapack: {', '.join(REAL)}"
-        ),
-    ]
+    pytestmark = live()
 
     def test_at_11_fresh_write_is_readable_from_meko(self) -> None:
         """AT-11: "then live -> a fresh write is visible in the Meko portal"."""

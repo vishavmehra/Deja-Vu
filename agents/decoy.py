@@ -9,14 +9,14 @@ import logging
 import random
 from typing import Protocol
 
-from adapters.llm.base import LLM, LLMError
+from adapters.llm.base import LLM, BadReply, LLMError
 from adapters.meko.store import Store
 from agents_support.decoy_guard import canned, language, stop_signal, violation
 from agents_support.decoy_persona import persona
 from core import config
 from core.types import SCHEMA_VERSION, Assignment, Session, Turn
 
-PROMPT_ID = "PR-decoy-persona v4"  # v1 + move line (v2), filled persona (v3), persona gender (v4)
+PROMPT_ID = "PR-decoy-persona v5"  # v5: hard length limit
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +63,8 @@ Persona: {name}, {age}, {occupation}, writes in {lang} with {style_notes}. All d
 invented.
 
 Rules:
-- Write only the next message, at most 2 sentences.
+- HARD LIMIT: at most {max_sentences} sentences and {max_chars} characters. Every ".", "?",
+  "!" or "।" ends a sentence. A longer reply is thrown away. Write only the next message.
 - Never claim to be police, a bank, an official or any real person.
 - Never threaten anyone.
 - Never pay, and never say a payment has been made.
@@ -100,6 +101,8 @@ def _prompt(assignment: Assignment, decoy_id: str, lang: str, turns: list[Turn])
     return _PROMPT.format(
         **persona(decoy_id)._asdict(),
         lang=_LANG_NAMES[lang],
+        max_sentences=config.MAX_REPLY_SENTENCES,
+        max_chars=config.MAX_REPLY_CHARS,
         instruction=_INSTRUCTIONS[assignment.response_class],
         move=assignment.move.removeprefix("mv_").replace("_", " "),
         own=" | ".join(own) or "none",
@@ -122,7 +125,13 @@ def _compose(
         for _ in range(config.DECOY_REPLY_ATTEMPTS):
             # prompts.md section 8: id and version with each call. Never the text.
             log.info("model call %s on %s:%s", PROMPT_ID, llm.provider, llm.model)
-            reply = llm.complete(prompt, _SCHEMA)["reply"]
+            try:
+                reply = llm.complete(prompt, _SCHEMA)["reply"]
+            except BadReply:  # the adapter has retried once: the canned line, no further call
+                if not any(t.speaker == "target" for t in turns):
+                    raise  # D-64: a failed first reply still ends the chat
+                rejected.append("schema")
+                break
             broken = violation(reply) if isinstance(reply, str) else "type"
             if broken is None:
                 return reply.strip()
@@ -145,10 +154,12 @@ def run(
     """Serve this decoy's first open assignment.
 
     Returns the session id, or None if nothing is open. `llm=None` is the offline mode.
-    A model failure mid-chat ends the session as `timeout` (flow 12.2), as does silence from
-    the other side. A failure before the first message is raised and leaves the assignment open.
-    The decoy stops replying if it is recognised or the other side has the wrong person. A
-    hostile caller can trigger this on purpose, so the reason and turn are logged and traced.
+    A later reply that is not in the asked format is replaced by a canned line. Any other model
+    failure mid-chat, and any on the first reply, ends the session as `timeout` (flow 12.2), as
+    does silence from the other side. A failure before the first message is raised and leaves the
+    assignment open. The decoy stops replying if it is recognised or the other side has the wrong
+    person. A hostile caller can trigger this on purpose, so the reason and turn are logged and
+    traced.
     """
     open_assignments = store.list_open_assignments(decoy_id)
     if not open_assignments:

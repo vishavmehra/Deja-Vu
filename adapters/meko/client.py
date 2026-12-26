@@ -1,8 +1,8 @@
 """Meko over plain HTTP: MCP tools and the Datapack REST API (wire details in _transport.py).
 
 This file and `_client_extras.py` are the only ones that name Meko tools or endpoints.
-Everything here comes from the public docs (research file `scratch/meko-reference.md`); NOTHING
-has been run against a live account.
+Written from the public docs (research file `scratch/meko-reference.md`). Parameter names match
+the live `tools/list` of 2026-12-26; a behaviour not marked "Confirmed by live call" is unverified.
 The key is read from the environment here, and is never logged or put in a message.
 """
 
@@ -16,7 +16,8 @@ from adapters.meko._client_extras import ClientExtras
 from adapters.meko._transport import MekoError, reply_rows
 from core import config
 
-# VERIFY IN MEKO: the MCP and REST base URLs below (documented, never called)
+# Confirmed by live call 2026-12-26: the MCP URL.
+# VERIFY IN MEKO: the REST base URL (documented, never called)
 MCP_URL = "https://mcp.mekodata.ai/mcp"
 REST_URL = "https://api.mekodata.ai/api/v1"
 # VERIFY IN MEKO: requests without a User-Agent header are rejected, and any value is accepted
@@ -75,11 +76,18 @@ class MekoClient(ClientExtras):
     # --- conversations ---
     def open_conversation(self, pack: str, key: str, title: str, agent_id: str) -> str:
         """`key` is Meko's dedup key: the same key reconnects the same conversation."""
-        # VERIFY IN MEKO: the dedup is per datapack. If it is per account, bench conditions on
-        # separate datapacks would share conversations (same keys for the same seed).
+        # Confirmed by live call 2026-12-26: `datapack_id` is the pack's id (a name is refused with
+        # datapack_access_denied), and one `session_id` gives the SAME conversation id in two
+        # datapacks. So the pack is part of the key: bench conditions on separate packs reuse
+        # keys, and must not share a conversation.
         data = self.call(
             "conversation_create",
-            {"session_id": key, "title": title, "agent_id": agent_id, "datapack_id": pack},
+            {
+                "session_id": f"{key}@{pack}",
+                "title": title,
+                "agent_id": agent_id,
+                "datapack_id": pack,
+            },
         )
         return data.get("id") or data["conversation_id"]
 
@@ -94,8 +102,10 @@ class MekoClient(ClientExtras):
         reasoning: str | None = None,
         plan: list[str] | None = None,
     ) -> None:
-        # VERIFY IN MEKO: the parameter names of conversation_add_message (input, output, seed,
-        # reasoning, plan), and that a repeated seed does not store the turn twice
+        # Confirmed by live call 2026-12-26: the parameter names (input, output, seed,
+        # reasoning, plan). A turn is written in the background: a read right after may not show
+        # it yet.
+        # VERIFY IN MEKO: that a repeated seed does not store the turn twice
         args = {
             "conversation_id": conversation_id,
             "input": user_text,
@@ -118,8 +128,8 @@ class MekoClient(ClientExtras):
 
     def conversations(self, pack: str) -> list[dict]:
         found: list[dict] = []
-        # VERIFY IN MEKO: conversation_list takes limit and offset, and replies with its rows
-        # under `conversations` and a `has_more` flag
+        # Confirmed by live call 2026-12-26: limit and offset, rows under `conversations`, a
+        # `has_more` flag. A conversation with no turn is not listed.
         while True:
             data = self.call(
                 "conversation_list",
@@ -132,7 +142,9 @@ class MekoClient(ClientExtras):
                 return found
 
     def turns(self, pack: str, conversation_id: str, agent_id: str | None) -> list[dict]:
-        # VERIFY IN MEKO: agent_id must be the creator's, and messages carry `output`
+        # Confirmed by live call 2026-12-26: messages carry `output`; a JSON string we sent
+        # comes back parsed, as an object.
+        # VERIFY IN MEKO: that another agent_id than the creator's is refused
         data = self.call(
             "conversation_get",
             {
@@ -149,8 +161,9 @@ class MekoClient(ClientExtras):
         self, pack: str, conversation_id: str, agent_id: str, text: str, metadata: dict
     ) -> str | None:
         """Returns the memory id, or None if Meko stored nothing."""
-        # VERIFY IN MEKO: a JSON string is stored byte for byte (docs disagree: it may pass
-        # through fact extraction), and the size limit of `text` and `metadata`
+        # Confirmed by live call 2026-12-26: a JSON string comes back from the listing as the
+        # same string.
+        # VERIFY IN MEKO: the size limit of `text` and `metadata`
         data = self.call(
             "memory_add",
             {
@@ -169,18 +182,21 @@ class MekoClient(ClientExtras):
         texts: list[str] = []
         page = 1
         while True:
-            # VERIFY IN MEKO: no agent_id means all agents; conversation_id does not filter
+            # Confirmed by live call 2026-12-26: no agent_id means all agents; conversation_id
+            # does not filter
             data = self.call(
                 "memory_get_all",
                 {
                     "conversation_id": conversation_id,
                     "datapack_id": pack,
                     "page": page,
-                    # VERIFY IN MEKO: max page size of the memory listing (U-05)
+                    # Confirmed by live call 2026-12-26: the server caps page_size at 100 (tool
+                    # description)
                     "page_size": config.MEKO_MEMORY_PAGE,
                 },
             )
-            # VERIFY IN MEKO: the list is `memories` and each row's text is `data`
+            # Confirmed by live call 2026-12-26: the list is `memories`, each row's text is
+            # `data`, and the reply has `total_pages`
             rows = reply_rows("memory_get_all", data, "memories", "results")
             texts += [r.get("data") or r.get("memory") or "" for r in rows]
             if page >= data.get("total_pages", 1) or not rows:
@@ -191,7 +207,9 @@ class MekoClient(ClientExtras):
         self, pack: str, conversation_id: str, agent_id: str, memory_ids: list[str]
     ) -> list[str]:
         """Returns the ids Meko did not find."""
-        # VERIFY IN MEKO: U-01, one-way move to shared knowledge; datapack owner/maintainer only
+        # Confirmed by live call 2026-12-26: the memory keeps its id, leaves the private listing
+        # and is found by knowledgebase_search.
+        # VERIFY IN MEKO: U-01, another member's view; datapack owner/maintainer only
         data = self.call(
             "memory_promote",
             {
@@ -207,8 +225,9 @@ class MekoClient(ClientExtras):
         self, pack: str, conversation_id: str, query: str, agent_id: str | None, limit: int
     ) -> dict:
         """The whole reply: `results` buckets plus `match_quality` (U-02)."""
-        # VERIFY IN MEKO: the context_search parameters (query, conversation_id, agent_id,
-        # datapack_id, limit) and that `results` is an object of buckets
+        # Confirmed by live call 2026-12-26: the parameters; `results` is an object of buckets
+        # (memory rows carry `id`, `memory`, `score`), with `match_quality`, `agent_hint`,
+        # `token_savings`
         data = self.call(
             "context_search",
             {

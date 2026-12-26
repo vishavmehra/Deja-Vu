@@ -16,6 +16,7 @@ import pytest
 from adapters.meko.store import Store
 from agents import cartographer, librarian, verifier
 from core.types import SCHEMA_VERSION, Session, Turn
+from tests.live_guard import refusal
 from tools import seed_negatives
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -165,7 +166,12 @@ def live(*extra: str) -> list[pytest.MarkDecorator]:
     wanted = ["MEKO_API_KEY", "MEKO_DATAPACK_OPS", *extra]
     missing = [name for name in wanted if not os.environ.get(name)]
     reason = f"needs live Meko: {', '.join(missing)} not set"
-    return [pytest.mark.integration, pytest.mark.skipif(bool(missing), reason=reason)]
+    refused = refusal(os.environ)
+    return [
+        pytest.mark.integration,
+        pytest.mark.skipif(bool(missing), reason=reason),
+        pytest.mark.skipif(bool(refused), reason=refused),
+    ]
 
 
 def live_llm_vars() -> tuple[str, ...]:

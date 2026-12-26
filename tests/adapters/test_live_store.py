@@ -13,16 +13,17 @@ import httpx
 import pytest
 
 from adapters.meko.client import MekoClient, MekoError
+from adapters.meko.live import SESSION_MARK
 from adapters.meko.records import BenchmarkRow, EdgeRow, Family, GraphVersionRow, StartRow
 from adapters.meko.store import LiveStore
 from core.types import Assignment, Entity, Observation, Session, Turn
-from tests.integration.test_meko_live import not_throwaway
+from tests.live_guard import refused_packs
 
 
 class Server:
     def __init__(self):
         self.memories = []  # (pack, id, text)
-        self.conversations = {}  # (pack, session key) -> dict
+        self.conversations = {}  # session key -> dict (live: not per datapack)
         self.artifacts = {}
         self.promoted = []
         self.writers = []  # agent_id of each memory_add
@@ -40,9 +41,9 @@ class Server:
 
     def conversation_create(self, session_id, title, agent_id, datapack_id):
         row = self.conversations.setdefault(
-            (datapack_id, session_id),
+            session_id,
             {"id": f"c{len(self.conversations)}", "title": title, "agent_id": agent_id,
-             "messages": {}},
+             "pack": datapack_id, "messages": {}},
         )  # fmt: skip
         return {"id": row["id"]}
 
@@ -52,12 +53,21 @@ class Server:
         return {"status": "accepted"}
 
     def conversation_list(self, datapack_id, limit, offset):
-        rows = [c for (pack, _), c in self.conversations.items() if pack == datapack_id]
+        rows = [c for c in self.conversations.values() if c["pack"] == datapack_id]
+        rows = [c for c in rows if c["messages"]]  # live Meko lists no empty conversation
         return {"conversations": rows[::-1][offset : offset + limit], "has_more": False}
 
     def conversation_get(self, conversation_id, **args):
         row = next(c for c in self.conversations.values() if c["id"] == conversation_id)
-        return {"messages": list(row["messages"].values())}
+        # live Meko hands a JSON `output` back parsed
+        messages = []
+        for message in row["messages"].values():
+            try:
+                message = {**message, "output": json.loads(message["output"])}
+            except ValueError:
+                pass
+            messages.append(message)
+        return {"messages": messages}
 
     def memory_add(self, text, datapack_id, **args):
         self.writers.append(args.get("agent_id"))
@@ -78,15 +88,16 @@ class Server:
     def context_search(self, datapack_id, **args):
         rows = [(i, t) for p, i, t in self.memories if p == datapack_id]
         private = [{"id": i, "memory": t, "score": 0.5} for i, t in rows if i not in self.promoted]
-        shared = [
-            {"id": f"k{i}", "chunk_text": t, "distance": 0.2,
-             "metadata_filters": {"source": "memory", "memory_id": i}}
-            for i, t in rows if i in self.promoted
-        ]  # fmt: skip
-        return {"results": {"memory": private, "knowledge_base": shared}, "match_quality": "mid"}
+        # live Meko left this bucket empty for promoted memories (2026-12-26)
+        return {"results": {"memory": private, "knowledge_base": []}, "match_quality": "mid"}
 
     def knowledgebase_search(self, datapack_id, **args):
-        return {"results": [], "count": 0}
+        rows = [
+            {"id": f"k{i}", "chunk_text": t, "distance": 0.2,
+             "metadata_filters": {"source": "memory", "memory_id": i}}
+            for p, i, t in self.memories if p == datapack_id and i in self.promoted
+        ]  # fmt: skip
+        return {"results": rows, "count": len(rows)}
 
     def selflearning_status(self, datapack_id, **args):
         return {"quality": "low", "datapack": datapack_id}
@@ -374,7 +385,8 @@ def test_calls_are_counted_by_purpose(server):
         store.list_families()
     counts = store.purpose_counts()
     assert counts["check"]["context_search"] == 1
-    assert counts["console"] == {"context_search": 1}
+    # an empty knowledge bucket costs one knowledge search per pack (the fixture has one)
+    assert counts["console"] == {"context_search": 1, "knowledgebase_search": 1}
     assert sum(sum(c.values()) for c in counts.values()) == sum(store.call_counts().values())
     with pytest.raises(ValueError), store.purpose("other"):
         pass
@@ -407,14 +419,39 @@ def test_search_keeps_meko_quality_and_token_savings(server):
     assert meta.token_savings == {"tokens_saved": 5}
 
 
-def test_live_round_refuses_datapacks_that_are_not_throwaway():
+def test_live_tests_run_only_on_declared_test_datapacks():
     env = {
-        "MEKO_DATAPACK_OPS": "dv-test-2026-12-25",
-        "MEKO_DATAPACK_FAM_INVESTMENT": "dv-fam-investment",
+        "DV_LIVE_TEST_DATAPACKS": "id-test-a, id-test-b,",
+        "MEKO_DATAPACK_OPS": "id-test-a",
+        "MEKO_DATAPACK_INTEL": " id-test-b ",
         "MEKO_DATAPACK_NEGATIVES": "",
         "MEKO_API_KEY": "x",
     }
-    assert not_throwaway(env) == ["MEKO_DATAPACK_FAM_INVESTMENT"]
+    assert refused_packs(env) == []
+    env["MEKO_DATAPACK_FAM_INVESTMENT"] = "id-real"
+    env["DV_AT10_DATAPACK_ON"] = "id-real"
+    assert refused_packs(env) == ["DV_AT10_DATAPACK_ON", "MEKO_DATAPACK_FAM_INVESTMENT"]
+    # nothing declared: every set pack is refused, a "dv-test-" name included
+    assert refused_packs({"MEKO_DATAPACK_OPS": "dv-test-x"}) == ["MEKO_DATAPACK_OPS"]
+
+
+def test_same_key_in_two_datapacks_is_two_conversations(server):
+    client = MekoClient(httpx.MockTransport(server), sleep=lambda _: None)
+    first = client.open_conversation("pack-a", "k", "t", "agent")
+    assert client.open_conversation("pack-a", "k", "t", "agent") == first
+    assert client.open_conversation("pack-b", "k", "t", "agent") != first
+
+
+def test_a_session_output_meko_parsed_and_stringified_still_loads(server):
+    with make(server) as store:
+        store.save_conversation(session("s1"), "decoy_01")
+        store.save_conversation(session("s2"), "decoy_01")
+    (first, _) = [c for c in server.conversations.values() if c["title"].startswith("dv-session")]
+    ((_, message),) = first["messages"].items()
+    body = json.loads(message["output"].removeprefix(SESSION_MARK))
+    # as live Meko returned a JSON output on 2026-12-26: an object, the large integer a string
+    message["output"] = json.dumps({**body, "seq": str(body["seq"])})
+    assert [s.session_id for s in make(server).list_conversations()] == ["s1", "s2"]
 
 
 def test_one_bad_record_is_skipped_and_the_rest_load(server, caplog):
@@ -432,9 +469,9 @@ def test_one_bad_record_is_skipped_and_the_rest_load(server, caplog):
     for conversation in server.conversations.values():
         if conversation["title"] == "dv-session bad":
             (turn,) = conversation["messages"].values()
-            body = json.loads(turn["output"])
+            body = json.loads(turn["output"].removeprefix(SESSION_MARK))
             body["session"]["turns"][0]["moves"] = {"mv_bogus": 1.0}
-            turn["output"] = json.dumps(body)
+            turn["output"] = SESSION_MARK + json.dumps(body)
     fresh = make(server)
     fresh.refresh()
     fresh.refresh()  # a row is reported once, however often it is read

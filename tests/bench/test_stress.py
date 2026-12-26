@@ -7,6 +7,7 @@ import pytest
 
 from adapters.meko.fake import FakeStore
 from adapters.meko.records import EdgeRow, Family, StartRow
+from agents import checker
 from bench import stress
 from core import config
 
@@ -104,3 +105,18 @@ def test_the_command_refuses_the_fake_store(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("DV_ENV", "test")
     with pytest.raises(SystemExit, match="live Meko"):
         stress.main(["--seed", "7"])
+
+
+def test_each_check_is_scored_with_its_own_order_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, bool] = {}
+    real = checker.align
+
+    def spy(*args, **kwargs):
+        seen[kwargs["check_id"]] = kwargs["order_known"]
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(checker, "align", spy)
+    _run(_store(), runs=2)
+    planned = {f"st-{i}": c.order_known for i, c in enumerate(stress.plan(7, 2))}
+    assert set(planned.values()) == {True, False}
+    assert seen == planned  # includes the retried fault checks, which run last

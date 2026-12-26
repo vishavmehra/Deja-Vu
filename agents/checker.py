@@ -47,9 +47,11 @@ def check(
     money_moved: bool = False,
     tagger: Tagger | None = None,
     now: str | None = None,
+    order_known: bool = True,
 ) -> tuple[str, str]:
     """Return (fixed reply, check_id) for a forwarded message. Never raises on bad input
     or on a failing tagger or store. `now` (ISO 8601 UTC) is traced as `checked_at`.
+    `order_known` False says the lines may not be in the order written.
 
     `lang` is the person's own choice; None replies in the language of the forward
     (design-doc 19.1 and 21)."""
@@ -58,7 +60,7 @@ def check(
     elif lang != "hi-Latn" and lang not in replies.REPLIES["reply_no_match"]:
         lang = _DEFAULT_LANG
     try:
-        verdict = _verdict(text, lang, store, check_id, money_moved, tagger, now)
+        verdict = _verdict(text, lang, store, check_id, money_moved, tagger, now, order_known)
         reply = replies.reply(
             verdict.state, verdict.family_id, verdict.next_moves, lang, money_moved
         )
@@ -84,6 +86,7 @@ def _verdict(
     money_moved: bool,
     tagger: Tagger | None,
     now: str | None,
+    order_known: bool,
 ) -> Verdict:
     """Tag, align against shared memory and write the decision trace."""
     stage_ms: dict[str, float] = {}  # per-stage timings, for the trace only
@@ -127,12 +130,12 @@ def _verdict(
     scam_counts = _shared_counts(edges, starts, candidates, classes)
     genuine_counts = _shared_counts(edges, starts, genuine, classes)  # never pruned
     lap("counts")
-    # Lines of one pasted chat are in the order written; align treats a lone line as unordered.
+    # By default the lines of one pasted chat are in the order written; a lone line is unordered.
     verdict = align(
         turns,
         dict.fromkeys(scam_counts.edges, scam_counts),
         dict.fromkeys(genuine_counts.edges, genuine_counts),
-        order_known=True,
+        order_known=order_known,
         check_id=check_id,
     )
     if money_moved:  # the key of the reply actually shown

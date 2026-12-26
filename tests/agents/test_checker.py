@@ -9,6 +9,7 @@ import pytest
 
 from adapters.meko.fake import FakeStore
 from adapters.meko.records import EdgeRow, Family, SearchHit, StartRow
+from agents import checker
 from agents.checker import check
 from core import config, replies
 from core.script_model import Counts, to_rows, update_counts
@@ -255,3 +256,17 @@ def test_families_are_pruned_by_search_hits_only_when_there_are_many(limit, monk
 
     expected = [SCAM] if limit == 1 else [SCAM, "fam_police_parcel"]
     assert store.read_trace("c1").payload["candidates"] == sorted(expected)
+
+
+@pytest.mark.parametrize(("options", "expected"), [({}, True), ({"order_known": False}, False)])
+def test_the_order_flag_reaches_align(monkeypatch, options, expected):
+    seen = []
+    real = checker.align
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["order_known"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(checker, "align", spy)
+    _run(f"{ARREST}\n{BANK}", _store(), **options)
+    assert seen == [expected]

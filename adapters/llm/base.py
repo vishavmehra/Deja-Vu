@@ -280,15 +280,24 @@ def _matches(value: object, schema: dict) -> bool:
 
 def get_llm(name: str | None = None, **kwargs: object) -> LLM:
     """Build the adapter for `name`, or for LLM_PROVIDER. No silent fallback."""
+    from adapters.llm.anthropic import AnthropicLLM
     from adapters.llm.google import GoogleLLM
     from adapters.llm.meta import MetaLLM
     from adapters.llm.nebius import NebiusLLM
 
-    providers = {"meta": MetaLLM, "nebius": NebiusLLM, "google": GoogleLLM, "fake": FakeLLM}
+    providers = {
+        "meta": MetaLLM,
+        "nebius": NebiusLLM,
+        "google": GoogleLLM,
+        "anthropic": AnthropicLLM,
+        "fake": FakeLLM,
+    }
     name = name or os.environ.get("LLM_PROVIDER", "")
     # env.template.md 2.5: the fake is never picked outside tests.
     if "PYTEST_CURRENT_TEST" not in os.environ:
         del providers["fake"]
     if name not in providers:
-        raise LLMError(f"unknown LLM provider {name!r}: set LLM_PROVIDER to meta, nebius or google")
+        raise LLMError(
+            f"unknown LLM provider {name!r}: set LLM_PROVIDER to meta, nebius, google or anthropic"
+        )
     return providers[name](**kwargs)
