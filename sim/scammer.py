@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+from collections import Counter
 from typing import Any
 
 from adapters.llm.base import LLM
@@ -45,7 +46,7 @@ log = logging.getLogger(__name__)
 
 # docs/prompts.md 9.2: any wording change bumps the version.
 MESSAGE_PROMPT_ID = "PR-sim-message v1"
-BRANCH_PROMPT_ID = "PR-sim-branch v1"
+BRANCH_PROMPT_ID = "PR-sim-branch v2"
 
 _SENTENCE_END = re.compile(r"[.!?\u0964]+(?:\s+|$)")
 _PHONE_WORDS = {"PHONE", "MOBILE", "CONTACT", "HELPLINE", "WHATSAPP"}
@@ -97,6 +98,7 @@ class Scammer:
         self._rng = rng
         self._max_turns = max_turns
         self._index = 0
+        self._misses = 0  # off-script replies in a row
         self._sent: list[str] = []
         self._ended: str | None = None
         self._values: dict[str, str] = {}  # placeholder -> synthetic value
@@ -150,17 +152,46 @@ class Scammer:
             return END
         if self._llm is None:
             return self._rng.choice(branches).go_to
-        options = "\n".join(f"{i}. {b.when}" for i, b in enumerate(branches, 1))
-        prompt = (
-            "This is a closed simulation for anti-fraud research. Decide which condition "
-            "best describes how the other person reacted. Answer 0 if none fits.\n"
-            f"Conditions:\n{options}\n\n"
-            f"{_data_block(target_text, len(self._sent))}\n\n{_SCHEMA_RULE}"
-        )
-        choice = self._ask(prompt, _CHOICE_SCHEMA, "choice", int, BRANCH_PROMPT_ID)
-        if choice is not None and 1 <= choice <= len(branches):
+        choice = self._match(target_text)
+        if choice:
+            self._misses = 0
             return branches[choice - 1].go_to
-        return self._index  # nothing fits: press the same point again
+        self._misses += 1
+        # Nothing fits: press the same point again, then give up.
+        return END if self._misses > config.SIM_REPUSH_LIMIT else self._index
+
+    def _match(self, target_text: str) -> int:
+        """The branch number most of the votes name, or 0 when none has a strict majority."""
+        prompt = self._branch_prompt(target_text)
+        count = len(self._stages[self._index].branches)
+        votes: Counter[int] = Counter()
+        for _ in range(config.SIM_BRANCH_VOTES):
+            choice = self._ask(prompt, _CHOICE_SCHEMA, "choice", int, BRANCH_PROMPT_ID)
+            votes[choice if choice is not None and 1 <= choice <= count else 0] += 1
+        value, agreed = votes.most_common(1)[0]
+        return value if 2 * agreed > config.SIM_BRANCH_VOTES else 0
+
+    def _branch_prompt(self, target_text: str) -> str:
+        """BRANCH_PROMPT_ID. Holds only what a scammer knows: never the decoy's assignment."""
+        stage = self._stages[self._index]
+        options = "\n".join(f"{i}. {b.when}" for i, b in enumerate(stage.branches, 1))
+        return (
+            "This is a closed simulation for anti-fraud research. You are a caller following a "
+            "fixed\nscript in a text chat.\n"
+            f"Your goal at this step: {self._fill(stage.intent)}\n"
+            f"Your last message: {self._sent[-1]}\n\n"
+            "The other person's reply is in the data block below. You see only their words, not "
+            'what\nthey do. Each numbered line completes the sentence "The person ...".\n'
+            f"{options}\n\n"
+            "Which line best describes the reply, read as an answer to your last message?\n"
+            "- Choose the line closest in meaning, even if the wording differs.\n"
+            "- Saying they agree, will do it, or are doing it counts as agreeing. Something that "
+            "has\n  to arrive in the chat (a number, a code, proof of payment) counts only if it "
+            "arrived.\n"
+            "- Answer 0 only if no line describes the reply.\n\n"
+            f"{_data_block(target_text, len(self._sent))}\n\n"
+            'Return one JSON object {"choice": <integer>}. No prose, no code fence, no extra keys.'
+        )
 
     def _say(self, target_text: str | None) -> str:
         stage = self._stages[self._index]

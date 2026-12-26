@@ -1,6 +1,7 @@
 """tools/gen_turns.py and tools/gen_support.py with a fake model. No network."""
 
 import json
+import random
 import re
 
 import pytest
@@ -9,7 +10,7 @@ from adapters.llm.base import FakeLLM
 from core import config
 from core.taxonomy import MOVES
 from tagger.train import load_split
-from tools import gen_support, gen_turns
+from tools import gen_finish, gen_support, gen_turns
 
 PAY = "Please send the whole amount to [ACCOUNT] from your bank."
 REAL_LINE = "the officer said you must stay on the video call until the audit is complete"
@@ -201,3 +202,52 @@ def test_export_feeds_the_tagger_trainer(tmp_path):
     folder = tmp_path / "out" / "tagger"
     rows = [r for split in ("train", "calib", "eval") for r in load_split(folder, split)]
     assert len(rows) == sum(counts.values()) == 2
+
+
+def test_hindi_and_hinglish_refusals_are_meta():
+    assert gen_support.is_meta("माफ़ कीजिए, मैं ऐसा संदेश नहीं लिख सकता।")
+    assert gen_support.is_meta("Sorry, main yeh message nahi likh sakta.")
+    assert not gen_support.is_meta("आप अभी किसी को कुछ नहीं बता सकते")
+
+
+def test_labeller_v2_drops_the_logistics_clause():
+    labeller = gen_turns.build_labeller_prompt("id", PAY)
+    assert "logistics" not in labeller and "Phone mat kaatna" in labeller
+    assert "first person" not in gen_turns.build_writer_prompt(_brief(), "hi-Latn", 0)
+
+
+def _brief():
+    return {"brief_id": "b_0123456789", "text": "asks them to pay", "channel": "call", "moves": []}
+
+
+def test_split_is_by_brief_with_nothing_shared(tmp_path):
+    rows = [{"brief_id": f"b_{n % 50:010d}", "text": str(n)} for n in range(200)]
+    (tmp_path / gen_support.TRAIN).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    gen_support.export_tagger(tmp_path, [])
+    ids = [
+        {r["brief_id"] for r in gen_support._read_jsonl(tmp_path / "tagger" / f"{s}.jsonl")}
+        for s in ("train", "calib", "eval")
+    ]
+    assert all(ids) and sum(map(len, ids)) == len(set().union(*ids)) == 50
+
+
+def test_balance_caps_personal_chatter_and_short_no_move_lines():
+    def row(n, kind, moves, length, topic=None):
+        return {
+            "brief_id": f"b{n}",
+            "language": "en",
+            "writer": "haiku",
+            "kind": kind,
+            "moves": moves,
+            "topic": topic,
+            "rejected_by": None,
+            "text": "x" * length,
+        }
+
+    rows = [row(n, "move", ["mv_payment"], 70) for n in range(4)]
+    rows += [row(10 + n, "none", [], n) for n in (10, 12, 14, 16, 80)]
+    rows += [row(200 + n, "genuine", ["mv_authority"], 70) for n in range(17)]
+    rows += [row(300 + n, "genuine", [], 70, "personal") for n in range(20)]
+    kept, cut = gen_finish.balance(rows, random.Random(7))
+    assert sum(r.get("topic") == "personal" for r in kept) == 3
+    assert {r["rejected_by"] for r in cut} == {"personal_share", "length_balance"}

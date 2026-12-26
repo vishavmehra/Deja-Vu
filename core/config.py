@@ -88,6 +88,8 @@ MAX_REPLY_SENTENCES = 2  # decoy reply (prompts.md decoy prompt: at most 2 sente
 SIM_MAX_TURNS = 20  # simulator: scammer messages per conversation (no number in docs)
 MAX_STORE_CALLS = 5000  # runner stops and asks after this many Meko calls (performance.md 4.6)
 SIM_MAX_SENTENCES = 3  # per model-written scammer message; the code enforces it, not the model
+SIM_REPUSH_LIMIT = 2  # simulator: re-pushes of one stage after an off-script reply, then it leaves
+SIM_BRANCH_VOTES = 3  # simulator: model calls per branch decision; strict majority wins
 
 # --- Adapters (Meko client and store, language-model transport) ---
 MEKO_ATTEMPTS = 3  # tries per Meko request when no deadline is set; under one there is one try
@@ -191,6 +193,15 @@ GEN_LENGTH_FALLBACK = (10, 300)  # characters, when no real turns of a channel e
 GEN_DEVANAGARI_SHARE = 0.6  # least Devanagari share of the letters in a Hindi line
 GEN_CALIB_SHARE = 0.1  # of briefs, for tagger calibration
 GEN_EVAL_SHARE = 0.1  # of briefs, generated dev part (never reported as accuracy)
+# Version 2 (tools/gen_v2.py, scratch/judge_setb/verdict.md).
+GEN_TODAY_SHARE = 0.3  # of non-urgency writer calls asked to use a time word with no deadline
+GEN_V2_KEEP = 2  # accepted lines kept per new brief, language and writer (3 for genuine)
+GEN_V2_ROUNDS = 3  # writer rounds for a new brief that has no accepted line yet
+GEN_V2_PATTERN_LINES = 60  # accepted lines per language for each false-alarm pattern
+GEN_V2_PATTERN_ROUNDS = 3  # writer rounds spent at most to reach that
+GEN_V2_HELDOUT_BRIEFS = 4  # least distinct unseen briefs in a refilled held-out cell
+GEN_V2_PERSONAL_SHARE = 0.15  # most of the genuine lines that may be personal chatter
+GEN_V2_LENGTH_RATIO = 0.93  # no-move median length is brought to this share of the move median
 # US dollars per million tokens (input, output). Claude: claude-api skill, cached 2026-12-10.
 # Nebius: scratch/model_compare.py, 2026-12-26.
 GEN_PRICES_PER_MTOK = {

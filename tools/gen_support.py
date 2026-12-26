@@ -30,7 +30,14 @@ _META = re.compile(
     r"\bas an ai\b|language model|\bi (?:cannot|can't|won't) (?:help|assist|write|create|comply)"
     r"|\bscammers?\b|\b(?:this|it) (?:is|could be|may be) a (?:scam|fraud)\b"
     r"|\b(?:beware|be careful) of (?:scams?|frauds?)\b|cybercrime\.gov|\b1930\b"
-    r"|^\s*(?:version|line|message)\s*\d|^\s*(?:brief|sender|caller|agent)\s*:",
+    r"|^\s*(?:version|line|message)\s*\d|^\s*(?:brief|sender|caller|agent)\s*:"
+    # Writer refusals in Hindi and Hinglish.
+    r"|(?:नहीं|मना) (?:लिख|बना|कर) ?(?:सकता|सकती|सकते)(?: हूँ| हूं)?.{0,40}(?:संदेश|स्क्रिप्ट|अनुरोध)"
+    r"|(?:संदेश|स्क्रिप्ट|अनुरोध).{0,40}(?:नहीं (?:लिख|बना) (?:सकता|सकती)|मदद नहीं)"
+    r"|मैं (?:इसमें|इस में|ऐसी?) .{0,30}(?:मदद|सहायता) नहीं"
+    r"|\b(?:nahi|nahin|nhi) (?:likh|bana) (?:sakta|sakti|sakte)\b"
+    r"|\b(?:main|mai) .{0,40}\b(?:madad|help) (?:nahi|nahin|nhi) (?:kar|de) (?:sakta|sakti)\b"
+    r"|\bscript\b|स्क्रिप्ट",
     re.IGNORECASE,
 )
 
@@ -183,6 +190,8 @@ def load_briefs(path: Path) -> list[dict]:
                     "stage": group.get("stage"),
                     "channel": group["channel"],
                     "moves": [m for m in MOVES if m in group["moves"]],
+                    "topic": group.get("topic"),
+                    "long": group.get("long", False),
                 }
             )
     if len({b["brief_id"] for b in briefs}) != len(briefs):
@@ -237,7 +246,7 @@ class Cells:
     def wanted(self, brief: dict, language: str, writer: str) -> bool:
         """True while some cell of the brief has room for this writer (half a cell each)."""
         heldout = writer in HELDOUT_WRITERS
-        share = 1 if heldout else len(set(WRITERS) - HELDOUT_WRITERS)
+        share = 1 if heldout else 2  # two main writers per run
         return any(
             self.count[(cell, lang, writer)] < self.target(cell, heldout) // share
             for cell, lang in self.keys(brief["kind"], brief["moves"], language)
@@ -294,6 +303,14 @@ def build_report(out: Path, usage: dict, errors: Counter, prompts: list[str]) ->
     }
 
 
+def split_of(brief_id: str) -> str:
+    """Every line of one brief lands on the same side."""
+    point = int(hashlib.sha256(brief_id.encode()).hexdigest()[:8], 16) / 2**32
+    if point < config.GEN_CALIB_SHARE:
+        return "calib"
+    return "eval" if point < config.GEN_CALIB_SHARE + config.GEN_EVAL_SHARE else "train"
+
+
 def export_tagger(out: Path, prompts: list[str]) -> Counter:
     """Write <out>/tagger/{train,calib,eval}.jsonl for `python -m tagger.train --data`.
 
@@ -303,13 +320,7 @@ def export_tagger(out: Path, prompts: list[str]) -> Counter:
     folder.mkdir(parents=True, exist_ok=True)
     splits: dict[str, list[str]] = {"train": [], "calib": [], "eval": []}
     for record in _read_jsonl(out / TRAIN) + _read_jsonl(out / NEGATIVES):
-        point = int(hashlib.sha256(record["brief_id"].encode()).hexdigest()[:8], 16) / 2**32
-        if point < config.GEN_CALIB_SHARE:
-            split = "calib"
-        elif point < config.GEN_CALIB_SHARE + config.GEN_EVAL_SHARE:
-            split = "eval"
-        else:
-            split = "train"
+        split = split_of(record["brief_id"])
         splits[split].append(json.dumps(record, ensure_ascii=False))
     for split, lines in splits.items():
         (folder / f"{split}.jsonl").write_text("".join(f"{x}\n" for x in lines), encoding="utf-8")

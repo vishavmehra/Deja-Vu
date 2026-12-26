@@ -162,6 +162,40 @@ def verbatim(items: Sequence) -> dict:
     }
 
 
+def sensitivity(cases: Sequence, loo: Sequence, rerun: Callable) -> dict:
+    """Headline again on less of the data. `rerun` evaluates a case list: a dropped case
+    leaves training and test."""
+    rows = {}
+    for label, flag in (
+        ("without thin records", "thin"),
+        ("without romance-opening cases", "romance_opening"),
+        ("without family-variant cases", "variant"),
+        ("without second-hand records", "second_hand"),
+    ):
+        kept = [c for c in cases if flag not in c.flags]
+        if len(kept) < len(cases):
+            items = rerun(kept)
+            rows[label] = {"cases": len(kept), **table(items)}
+    stated = {
+        (c.case_id, i): s for c in cases for i, s in enumerate(c.order_stated) if s is not None
+    }
+    if stated:
+        items = [i for i in loo if stated.get((i.case_id, i.index))]
+        rows["predicted step's order stated by the report"] = {
+            "cases": len({i.case_id for i in items}),
+            "steps with the flag": len(stated),
+            "steps with stated order": sum(stated.values()),
+            "items with the flag": sum((i.case_id, i.index) in stated for i in loo),
+            **table(items),
+        }
+    high = [i for i in loo if i.all_high]
+    rows["high-confidence labels only (predicted step)"] = {
+        "cases": len({i.case_id for i in high}),
+        **table(high),
+    }
+    return rows
+
+
 def _cell(r: dict) -> str:
     if r["value"] is None:
         return "no items"
@@ -192,7 +226,7 @@ def _headline(result: dict) -> list:
             _cell(t["model_minus_table_top3"]),
         ]
     )
-    title = "Headline: shipped behaviour, leave one case out"
+    title = "Headline: shipped behaviour, leave one fold out (a case and any sharing its origin)"
     return _table(result, title, ("System", "top-1", "top-3"), rows)
 
 
@@ -296,6 +330,18 @@ def _slices(result: dict) -> list:
     return _table(result, "Slices, shipped behaviour", ("Slice", "Measure", "Result"), rows)
 
 
+def _sensitivity(result: dict) -> list:
+    rows = [
+        [name, str(r["cases"]), _cell(r["model_top1"]), _cell(r["model_top3"]),
+         _cell(r["model_minus_table_top1"]), _cell(r["model_minus_table_top3"])]
+        for name, r in result["sensitivity"].items()
+    ]  # fmt: skip
+    title = "Sensitivity: shipped behaviour on less of the data"
+    header = ("Rows kept", "cases", "model top-1", "model top-3", "minus table top-1",
+              "minus table top-3")  # fmt: skip
+    return _table(result, title, header, rows)
+
+
 def markdown(result: dict) -> str:
     families = ", ".join(f"{n} {f}" for f, n in result["families"].items())
     lines = [
@@ -310,6 +356,6 @@ def markdown(result: dict) -> str:
         f"Held out together: {result['groups_larger_than_one']} ({result['groups']} groups).",
         f"Steps per move (counts only): {result['per_move_step_counts']}",
     ]
-    for part in (_headline, _ladder, _rank_free, _family, _multi, _verbatim, _slices):
+    for part in (_headline, _ladder, _rank_free, _family, _multi, _sensitivity, _verbatim, _slices):
         lines += part(result)
     return "\n".join(lines) + "\n"
