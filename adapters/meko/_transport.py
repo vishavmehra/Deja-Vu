@@ -20,6 +20,8 @@ from core import config
 
 PROTOCOL_VERSION = "2025-06-18"
 RETRY_STATUS = {429, 500, 502, 503, 504}
+# `MekoError` codes of a failure that may pass if tried again (also used by the learning runner)
+TRANSIENT_CODES = {"network", "timeout", "session_expired", *map(str, RETRY_STATUS)}
 PURPOSES = ("learn", "check", "console", "test")
 
 
@@ -53,6 +55,7 @@ class Transport:
         self._sleep = sleep
         self._session_id: str | None = None
         self._ready = False
+        self._handshake = threading.Lock()  # searches share one client across threads
         self._next_id = 0
         self.calls: Counter[str] = Counter()  # by tool or REST route
         self.purpose_calls: Counter[tuple[str, str]] = Counter()  # (purpose, tool or route)
@@ -193,6 +196,10 @@ class Transport:
         return message.get("result", {})
 
     def _connect(self) -> None:
+        with self._handshake:
+            self._shake_hands()
+
+    def _shake_hands(self) -> None:
         if self._ready:
             return
         self._session_id = None  # a half-finished handshake starts over

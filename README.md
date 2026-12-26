@@ -26,14 +26,14 @@ Decoy agents talk to scammers, and each reacts differently on purpose. What they
 
 ## Status
 
-As of 2026-12-25.
+As of 2026-12-26.
 
 | Area | State |
 | --- | --- |
 | Core logic: move taxonomy, script model, alignment, coverage, entity patterns, fixed replies | Implemented, unit-tested |
 | Agents, Meko adapter, language model adapters, simulator, benchmark, API | Implemented, tested offline against stand-ins |
 | Web console and check form | Implemented, with a sample-data mode |
-| Anything against live Meko or a live language model | **Not yet run** |
+| Anything against live Meko or a live language model | Live Meko tests passed 7 of 7 on test datapacks and a real language model has run (2026-12-26) |
 | Benchmark numbers | **None exist** |
 | Move tagger | Trained only on a synthetic, self-authored seed set. Not calibrated on real data |
 | Real gold set | **Empty** |
@@ -107,7 +107,7 @@ A small runner (`orchestrate/runner.py`) starts the agents in a fixed order and 
 | `core/` | Taxonomy, script model, alignment, coverage, entity patterns, replies, thresholds | Pure: no network, clock, environment or disk |
 | `tagger/` | Text turn to move probabilities | Local multilingual encoder plus a scikit-learn head |
 | `adapters/meko/` | Every Meko call | The only place that names Meko tools |
-| `adapters/llm/` | Every language model call (Meta, Nebius, Google) | Never used by `core/` or the checker |
+| `adapters/llm/` | Every language model call (Google, Meta, Nebius, Anthropic Claude) | Never used by `core/` or the checker |
 | `agents/`, `agents_support/` | One job per agent; checks on what a decoy may say | No agent imports another |
 | `orchestrate/` | Starting agents | No data passing |
 | `sim/` | Simulated scammers and four fake sample scripts | Agents never import it |
@@ -138,7 +138,7 @@ It may add what came next in other chats like it. When nothing matches, it says 
 
 ## How Meko is used
 
-**This table describes code written from Meko's public docs. None of it has been verified against a live account.**
+**This table describes code first written from Meko's public docs. Live tests on test datapacks passed on 2026-12-26; not every behaviour described here has been checked.**
 
 | Meko part | What we do with it | File |
 | --- | --- | --- |
@@ -147,13 +147,13 @@ It may add what came next in other chats like it. When nothing matches, it says 
 | Shared memory (promote) | `memory_promote` after corroboration. If an id is not promoted, a new shared memory is written instead | `agents/verifier.py` |
 | Learning (what is still missing) | A gap becomes a decoy assignment. The strategist asks Meko's self-learning status report for gaps and gives the moves it names a fresh start. Without a report it uses only gaps computed from our stored edge counts | `agents/strategist.py`, `core/coverage.py` |
 | Shared memory off (ablation) | Same decoys, no sharing | `bench/experiments.py` |
-| Search | `context_search`, one per family datapack when a check finds moves, queried with move names and never with the person's words | `agents/checker.py` |
+| Search | A check answers from a warm snapshot of the shared memory held in Meko, refreshed on demand when older than `STORE_REFRESH_S` (30 s). Only when there are more than `CANDIDATE_TOP_N` (20) scam families does it search Meko for candidates (`context_search`, one per family datapack), with move names and never the person's words. Its trace is written to Meko after the reply | `agents/checker.py` |
 | Artifacts | Versioned playbooks and evidence packets | `agents/librarian.py`, `agents/tracer.py` |
 | Decision traces | Structured records of why. Learning records also get one conversation turn per batch with `reasoning` and `plan`. A public check saves one memory and no turn | `agents/auditor.py`, `adapters/meko/_live_tables.py` |
 | Tables (families, edges, observations, entities, benchmark runs) | No SQL tool is documented, so rows are stored as batched tagged memories and aggregated on the client | `adapters/meko/store.py`, `adapters/meko/_live_tables.py` |
 | All tool calls | One adapter | `adapters/meko/client.py` |
 
-The knowledge base is not used by any agent yet.
+No official advisories are loaded into Meko's knowledge base yet.
 
 **What the public docs told us, and what we do about it**
 
@@ -161,7 +161,7 @@ The knowledge base is not used by any agent yet.
 - **Saved conversations are visible to other members of a datapack** through search. Do not share a datapack that holds anything sensitive.
 - **Free-tier limits are lifetime, not monthly,** and two official pages give different numbers.
 
-**Still unverified on a live account:** whether stored text comes back byte for byte; how soon a promoted memory becomes searchable; which extra memories Meko extracts on its own from saved turns; which quota figures apply; rate limits for tool calls; and the reply shapes our adapter expects.
+**Still unverified on a live account:** whether stored text comes back byte for byte; how soon a promoted memory becomes searchable; which extra memories Meko extracts on its own from saved turns; which quota figures apply; rate limits for tool calls; and the reply shapes of calls the live tests did not exercise.
 
 ## Why was this flagged?
 
@@ -240,7 +240,7 @@ These are design choices. Their effect has not been measured yet.
 
 ## Limits and known issues
 
-- **Nothing has run against live Meko or a live language model.** Behaviour, quotas and limits may differ from the public docs.
+- **Live running has been tried only on test datapacks.** Behaviour, quotas and limits may differ from the public docs.
 - **Scammers are simulated and their scripts are self-authored.** Simulators are more consistent than people, so coverage results on them are an upper bound.
 - **The real gold set is empty.** When it exists it will be small, and claims will be limited to what its size supports.
 - **The tagger is uncalibrated** until real gold data exists.
@@ -252,8 +252,8 @@ These are design choices. Their effect has not been measured yet.
 - Hindi (including romanised) and English only. Text only, no live calls or screenshots.
 - A check accepts at most 10,000 characters. By default one client gets 5 checks a minute and 10 a day, inside a total of 10 a minute and 40 a day for everyone. A demo may need these raised.
 - The limits are held in memory, per process. A restart resets them. Behind a proxy, start uvicorn with `--forwarded-allow-ips` set to the proxy's address, or everyone shares one allowance.
-- **Meko's free quota is small and lifetime.** Public checks add no metered conversation turns. Each saved check trace still costs one memory write, and each check that finds moves runs one metered context search per family datapack. None of this has been measured live.
-- The check reads Meko live. A production version would use a signed snapshot.
+- **Meko's free quota is small and lifetime.** Public checks add no metered conversation turns. Each saved check trace still costs one memory write, and a check runs a metered context search only when there are more than 20 scam families. On 2026-12-26, on live Meko with small test datapacks, six checks replied in 135 to 276 ms (median 141 ms).
+- A check reads a warm snapshot of Meko, refreshed on demand, not Meko itself each time. The snapshot is not signed.
 - Official-advisory replies from a knowledge base are not built.
 - Meko's free tier expires artifacts 30 days after last access. `python -m tools.touch_artifacts` (Meko key) reads every stored playbook and evidence packet so they stay.
 - Not legally reviewed. **Do not point decoys at real people.**
@@ -329,8 +329,8 @@ Get-Content .env | Where-Object { $_ -match '^\w+=.+' } | ForEach-Object { $k, $
 | `MEKO_DATAPACK_OPS`, `MEKO_DATAPACK_INTEL` | Ids of datapacks you create in Meko. Both are needed |
 | `MEKO_DATAPACK_FAM_DIGITAL_ARREST`, `MEKO_DATAPACK_FAM_INVESTMENT` | One per scam family; the ops datapack is used if unset |
 | `MEKO_DATAPACK_NEGATIVES` | Datapack for the genuine-contact models |
-| `LLM_PROVIDER` and `<PROVIDER>_API_KEY` | `meta`, `nebius` or `google` |
-| `META_MODEL`, `NEBIUS_MODEL` or `GOOGLE_MODEL` | Model name for your provider |
+| `LLM_PROVIDER` and `<PROVIDER>_API_KEY` | `meta`, `nebius`, `google` or `anthropic` |
+| `META_MODEL`, `NEBIUS_MODEL`, `GOOGLE_MODEL` or `ANTHROPIC_MODEL` | Model name for your provider |
 | `DV_ENTITY_SALT` | Any long random string, used to hash entity values |
 | `DV_CONSOLE_KEY` | A secret you choose, at least 16 characters. If it is unset or shorter, every read route of the API is closed |
 | `DV_ALLOWED_ORIGINS` | `http://localhost:5173` for the local console |
@@ -428,7 +428,7 @@ curl -X POST http://127.0.0.1:8000/check -H "Content-Type: application/json" -d 
 
 - Built solo by Vishav Mehra during the hackathon period.
 - Planning and design used Claude (Fable and Opus). Implementation used Claude Sonnet subagents, reviewed by the planning session.
-- The learning agents are written to use free-tier models from Meta, Nebius or Google. No live model has been used yet.
+- The learning agents can use models from Google, Meta, Nebius or Anthropic Claude. Paid use of Nebius and Claude is approved. A real model has run.
 - The seed set, the genuine-contact examples and the sample scripts were written by a model. The hidden scripts were written as described under "What is simulated".
 - The checking path uses no language model.
 

@@ -3,8 +3,12 @@
 `POST /check` is public. Every GET route needs the console key. The forwarded text is handed
 to the checker and nowhere else: never logged, stored or echoed by this layer.
 
-The store is refreshed before every check and every console read, so nothing is served from
-before another process's last write (technical-doc 7.4, architecture 8.4).
+A check reads the store's warm snapshot. One older than `config.STORE_REFRESH_S` is refreshed in
+the background, on demand. One older than `config.STORE_MAX_AGE_S` is not judged on: the check
+waits for the refresh within its store budget, and degrades if that does not bring it up to date.
+The
+snapshot is a read cache of Meko, not a second store: nothing is kept in it that Meko does not
+hold. Every console read still refreshes first (technical-doc 7.4, architecture 8.4).
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ from core.types import to_dict
 
 log = logging.getLogger(__name__)
 _flush_lock = threading.Lock()  # the live store's flush is not safe to run twice at once
+_refresh_lock = threading.Lock()  # one refresh thread at a time per app
 public = APIRouter()
 console = APIRouter(dependencies=[Depends(require_console_key)])
 SharedStore = Annotated[Store, Depends(store_of)]
@@ -68,14 +73,17 @@ def post_check(
     check_id = secrets.token_urlsafe(16)  # unguessable, so deliberately not seeded
     now = datetime.now(UTC).isoformat()
     try:
-        # Refresh included (B-32).
         with store.purpose("check"), store.deadline(config.CHECK_STORE_BUDGET_S):
-            try:
-                store.refresh()  # if it fails, answer no-match rather than judge on stale memory
-            except Exception as error:
+            age = store.snapshot_age()
+            if age > config.STORE_REFRESH_S:
+                refresh = _refresh_in_background(request.app, store)
+                if age > config.STORE_MAX_AGE_S:
+                    # first thing in the deadline block, so the whole budget is what is left
+                    refresh.join(config.CHECK_STORE_BUDGET_S)
+            if store.snapshot_age() > config.STORE_MAX_AGE_S:
                 # flow 12.1: a degraded check is recorded. `check` does this for its own failures.
-                checker.trace_degraded(store, check_id, type(error).__name__, body.money_moved, now)
-                raise
+                checker.trace_degraded(store, check_id, "StaleSnapshot", body.money_moved, now)
+                raise MekoError("snapshot too old", "stale")
             reply, check_id = check(
                 body.text,
                 body.lang,
@@ -91,6 +99,25 @@ def post_check(
         reply = replies.reply("no_match", None, [], lang, body.money_moved)
     background.add_task(_save, store, check_id)  # runs after the reply has been sent
     return CheckResponse(reply=reply, check_id=check_id)
+
+
+def _refresh_in_background(app: FastAPI, store: Store) -> threading.Thread:
+    """The running refresh of the snapshot, started if there is none. It has its own, longer
+    deadline, so a result too late for a waiting check still serves the next one."""
+
+    def refresh() -> None:
+        try:
+            with store.purpose("check"), store.deadline(config.STORE_REFRESH_DEADLINE_S):
+                store.refresh()
+        except Exception as error:
+            code = getattr(error, "code", "")  # never the message
+            log.warning("store not refreshed: %s %s", type(error).__name__, code)
+
+    with _refresh_lock:
+        if app.state.refresh is None or not app.state.refresh.is_alive():
+            app.state.refresh = threading.Thread(target=refresh, daemon=True)
+            app.state.refresh.start()
+        return app.state.refresh
 
 
 def _save(store: Store, check_id: str) -> None:
@@ -235,6 +262,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     with app.state.store.purpose("check"):
         _warm_up("store", app.state.store.warm)
     _warm_up("tagger", lambda: checker.get_tagger().tag_many(["warm"]))
+    app.state.refresh = None
     app.state.clients = {}
     app.state.key_fails = {}
     app.state.cap = GlobalCap()

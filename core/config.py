@@ -63,6 +63,16 @@ RAW_RETENTION_HOURS = 24  # how long raw forwards are kept (P1)
 API_PAGE_SIZE = 25  # items per page on the console list routes, to keep responses small
 API_RATE_WINDOW_S = 60.0  # sliding window of the per-minute rate limits
 API_MAX_CLIENTS = 10_000  # clients tracked; past this the least recently seen is forgotten
+# A check on a snapshot (the API's read cache of Meko) older than this starts one background
+# refresh and is still answered from it. On demand only: an idle API makes no Meko calls.
+STORE_REFRESH_S = 30.0
+# A check never judges on a snapshot older than this: it waits for a refresh (the running one,
+# if any) inside CHECK_STORE_BUDGET_S, and degrades to the fixed no-match reply only if the
+# refresh fails or does not finish in time. A late refresh is kept for the next check.
+STORE_MAX_AGE_S = 120.0
+# Time limit of one refresh thread. Longer than CHECK_STORE_BUDGET_S, so that a refresh too
+# late for the waiting check still serves the next one.
+STORE_REFRESH_DEADLINE_S = 30.0
 API_MAX_TEXT_CHARS = 10_000  # longest forwarded text, a long pasted chat (web form mirrors it)
 # The longest accepted text is under this even when every character is JSON \u-escaped.
 API_MAX_BODY_BYTES = 64 * 1024
@@ -145,3 +155,6 @@ COLLECT_TIMEOUT_S = 60.0  # one HTTP request
 COLLECT_MAX_BYTES = 50 * 1024 * 1024  # largest response read into memory
 COLLECT_REDDIT_PAGE = 100  # posts per listing request (the API's documented maximum)
 COLLECT_MIN_DIGITS = 7  # a digit run this long is redacted (phone, account, card)
+COLLECT_MAX_STEP_CHARS = 300  # longest paraphrased step: a summary, never a copied article
+COLLECT_MAX_QUOTE_WORDS = 25  # longest direct quote kept from a news page
+COLLECT_MAX_PAGE_CHARS = 4200  # most page text shown to the reader; never saved

@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from adapters.llm.base import LLM, LLMError, get_llm
-from adapters.meko.store import LiveStore, MekoError, Store, get_store
+from adapters.meko.store import TRANSIENT_CODES, LiveStore, MekoError, Store, get_store
 from agents import auditor, cartographer, decoy, librarian, strategist, tracer, verifier
 from core import config
 from orchestrate.report import model_tokens, print_totals
@@ -41,7 +41,6 @@ from sim.scammer import DEFAULT_SCRIPTS_DIR, Scammer, Script, load_scripts
 
 # Rate limits and timeouts, plus the Meko failures below. Anything else stops the run.
 TRANSIENT = (LLMError, TimeoutError, ConnectionError)
-MEKO_TRANSIENT = {"network", "timeout", "429", "500", "502", "503", "504", "session_expired"}
 MEKO_REFUSED = {"401", "403", "no_key", "no_datapack"}  # plus any quota or limit code
 SAMPLE_TAG = "sample"
 _SAMPLE_ID = re.compile(rf"as:s-?\d+-{SAMPLE_TAG}-")  # an assignment made from sample scripts
@@ -188,7 +187,7 @@ def _run_round(
                 raise
             except (*TRANSIENT, MekoError) as error:
                 meko = isinstance(error, MekoError)
-                if meko and (_refused(error) or error.code not in MEKO_TRANSIENT):
+                if meko and (_refused(error) or error.code not in TRANSIENT_CODES):
                     raise
                 # The type or code only: a message could quote a prompt.
                 what = f"MekoError {error.code}" if meko else type(error).__name__

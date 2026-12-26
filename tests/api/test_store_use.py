@@ -1,4 +1,4 @@
-"""The API refreshes the store before reading and labels its calls by purpose."""
+"""The API labels its calls by purpose; console reads refresh the store first."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -64,15 +64,14 @@ def _record(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> list[tuple[s
     return calls
 
 
-def test_check_refreshes_first_and_counts_as_check(
+def test_check_reads_the_snapshot_and_counts_as_check(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = _record(client, monkeypatch)
     assert client.post("/check", json={"text": "hello sir"}).status_code == 200
-    assert calls[0] == ("refresh", "check")
     assert calls[-1] == ("flush", "check")
     assert {purpose for _, purpose in calls} == {"check"}
-    assert [method for method, _ in calls].count("refresh") == 1
+    assert "refresh" not in [method for method, _ in calls]
 
 
 @pytest.mark.parametrize("path", CONSOLE_PATHS)
@@ -93,6 +92,7 @@ def test_failed_refresh_gives_the_fixed_reply(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(client.app.state.store, "refresh", _unreachable)
+    monkeypatch.setattr(client.app.state.store, "list_families", _unreachable)
     response = client.post("/check", json={"text": "secret words", "lang": "hi"})
     assert response.status_code == 200
     assert response.json()["reply"] == replies.reply("no_match", None, [], "hi")

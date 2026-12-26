@@ -203,6 +203,29 @@ class MekoClient(ClientExtras):
                 return texts
             page += 1
 
+    def promoted_ids(self, pack: str, conversation_id: str) -> set[str]:
+        """Ids of the memories already promoted in the pack."""
+        found: set[str] = set()
+        page = 1
+        while True:
+            # Confirmed by live call 2026-12-26: `promoted=True` lists under `promoted_memories`,
+            # and a row's `id` is the id the memory had before promotion
+            data = self.call(
+                "memory_get_all",
+                {
+                    "conversation_id": conversation_id,
+                    "datapack_id": pack,
+                    "promoted": True,
+                    "page": page,
+                    "page_size": config.MEKO_MEMORY_PAGE,
+                },
+            )
+            rows = reply_rows("memory_get_all", data, "promoted_memories")
+            found |= {r.get("id") for r in rows}
+            if page >= data.get("total_pages", 1) or not rows:
+                return found
+            page += 1
+
     def promote(
         self, pack: str, conversation_id: str, agent_id: str, memory_ids: list[str]
     ) -> list[str]:

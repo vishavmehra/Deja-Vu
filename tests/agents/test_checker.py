@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from adapters.meko.client import MekoError
 from adapters.meko.fake import FakeStore
 from adapters.meko.records import EdgeRow, Family, SearchHit, StartRow
 from agents import checker
@@ -134,6 +135,7 @@ def test_unknown_language_falls_back_to_english():
 @pytest.mark.parametrize("method", ["list_families", "search", "list_edges", "write_trace"])
 def test_store_failure_gives_the_no_match_reply(method, monkeypatch, caplog):
     store = _store()
+    monkeypatch.setattr(config, "CANDIDATE_TOP_N", 0)  # so that search is reached
 
     def fail(*args, **kwargs):
         raise TimeoutError(f"boom {ARREST}")
@@ -270,3 +272,35 @@ def test_the_order_flag_reaches_align(monkeypatch, options, expected):
     monkeypatch.setattr(checker, "align", spy)
     _run(f"{ARREST}\n{BANK}", _store(), **options)
     assert seen == [expected]
+
+
+def test_a_failed_candidate_search_scores_every_family(monkeypatch):
+    """Search only prunes. Losing it must not lose the warning."""
+    store = _store()
+
+    def slow(*args, **kwargs):
+        raise MekoError("out of time", "timeout")
+
+    monkeypatch.setattr(store, "search", slow)
+    monkeypatch.setattr(config, "CANDIDATE_TOP_N", 1)  # even when pruning would have applied
+    _seed(store, "fam_police_parcel", "impersonation", [URG, PAY, URG, PAY], True)
+    _run(ARREST, store)
+    payload = store.read_trace("c1").payload
+    assert payload["candidates"] == sorted([SCAM, "fam_police_parcel"])
+    assert payload["verdict"]["state"] != "no_match"
+    assert "degraded" not in payload
+
+
+@pytest.mark.parametrize(
+    ("limit", "searched", "noted"),
+    [(config.CANDIDATE_TOP_N, 0, "skipped_all_families_aligned"), (1, 1, "used")],
+)
+def test_search_runs_only_when_there_are_too_many_families(limit, searched, noted, monkeypatch):
+    store = _store()
+    _seed(store, "fam_police_parcel", "impersonation", [URG, PAY, URG, PAY], True)
+    calls = []
+    monkeypatch.setattr(store, "search", lambda *args, **kwargs: calls.append(args) or [])
+    monkeypatch.setattr(config, "CANDIDATE_TOP_N", limit)  # 1: two scam families are "many"
+    _run(ARREST, store)
+    payload = store.read_trace("c1").payload
+    assert (len(calls), payload["search"]) == (searched, noted)

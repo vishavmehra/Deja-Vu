@@ -15,6 +15,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
+from adapters.meko._transport import TRANSIENT_CODES as TRANSIENT_CODES  # public: runner
 from adapters.meko._transport import MekoError as MekoError  # public: callers catch it
 from adapters.meko.records import (
     BenchmarkRow,
@@ -203,6 +204,11 @@ class Store(ABC):
         """Read what other processes have written since the last load. Call before each check
         and each agent step (technical-doc 7.4, architecture 8.4)."""
         return None
+
+    def snapshot_age(self) -> float:
+        """Seconds since the loaded state was last read from Meko (infinity if never). A store
+        with no remote calls is always current."""
+        return 0.0
 
     def deadline(self, seconds: float) -> AbstractContextManager[None]:
         """One time limit around everything this thread asks of the store inside the block.

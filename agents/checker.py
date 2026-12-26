@@ -16,7 +16,7 @@ from dataclasses import replace
 from typing import Protocol
 
 from adapters.meko.records import EdgeRow, StartRow
-from adapters.meko.store import Store
+from adapters.meko.store import MekoError, Store
 from core import config, replies
 from core.align import align
 from core.lang import detect_lang
@@ -118,11 +118,22 @@ def _verdict(
     classes = {f.family_id: f.scam_class for f in families}
     genuine = sorted(f for f, c in classes.items() if c == GENUINE_CLASS)
     scam = sorted(f for f, c in classes.items() if c != GENUINE_CLASS)
-    # Search by move names, not by the person's words.
-    hits = store.search(" ".join(seen))[: config.CANDIDATE_TOP_N] if seen else []
-    found = {hit.family_id for hit in hits}
-    # balance.md 3: prune by search hits only when there are many families.
+    # balance.md 3: prune by search hits only when there are many families. Otherwise every
+    # family is aligned anyway, so no search is made (each one is metered).
     many = len(scam) > config.CANDIDATE_TOP_N
+    hits, searched = [], "used"
+    if not many:
+        searched = "skipped_all_families_aligned"
+    elif not seen:
+        searched = "skipped_no_moves"
+    else:
+        try:  # search by move names, not by the person's words
+            hits = store.search(" ".join(seen))[: config.CANDIDATE_TOP_N]
+        except MekoError as error:
+            # Search only prunes: without it every family is scored, so the verdict is not weaker.
+            log.warning("check %s searched without pruning: %s", check_id, type(error).__name__)
+            searched = "failed_all_families_aligned"
+    found = {hit.family_id for hit in hits}
     candidates = ([f for f in scam if f in found] or scam) if many else scam
     lap("candidates")
 
@@ -176,6 +187,7 @@ def _verdict(
             "lines": line_count,  # over CHECK_MAX_LINES the tail was tagged as one line
             "stage_ms": stage_ms,
             "candidates": sorted(scam_counts.edges),
+            "search": searched,
             "genuine_models": sorted(genuine_counts.edges),
             "gate_match": config.GATE_MATCH,
             "gate_near": config.GATE_NEAR,

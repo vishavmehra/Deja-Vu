@@ -6,7 +6,7 @@ export type Lang = "en" | "hi" | "hi-Latn";
 export type CheckRequest = { text: string; lang?: Lang; money_moved: boolean };
 
 const TIMEOUT_MS = 20_000;
-export const MAX_TEXT_CHARS = 10_000; // api/schemas.py
+export const MAX_TEXT_CHARS = 10_000; // API_MAX_TEXT_CHARS in core/config.py
 
 // Placeholder only. It is not advice: real sentences come from core/replies.py through the API.
 const SAMPLE =

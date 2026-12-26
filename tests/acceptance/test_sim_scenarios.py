@@ -93,18 +93,7 @@ def test_poisoner_leaves_the_shared_graph_unchanged(store: FakeStore) -> None:
     assert all("held private, not quarantined" in t.payload["reason"] for t in holds)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "A lone identity is held private, never quarantined: the verifier quarantines only "
-        "corroborated observations beyond MAX_INFLUENCE (technical-doc 5.8), while testing.md "
-        "section 6 expects 'Quarantined'."
-    ),
-)
-def test_poisoner_is_quarantined(store: FakeStore) -> None:
-    """testing.md section 6: "Poisoner -> Quarantined"."""
-    _poison(store)
-    assert store.list_observations(status="quarantined")
+# Verdict Q20: a lone identity is held private, not quarantined (asserted above).
 
 
 def test_flood_from_one_identity_is_quarantined_beyond_the_cap(store: FakeStore) -> None:

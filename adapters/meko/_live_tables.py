@@ -26,6 +26,7 @@ from functools import wraps
 from typing import Any
 
 from adapters.meko._fake_tables import FakeTables
+from adapters.meko._transport import TRANSIENT_CODES
 from adapters.meko.client import MekoClient, MekoError
 from adapters.meko.records import BenchmarkRow, EdgeRow, Family, GraphVersionRow, StartRow
 from core import config
@@ -66,6 +67,7 @@ class LiveTables(FakeTables):
         self._lock = threading.RLock()
         self._flushing = threading.Lock()  # one flush at a time keeps markers last
         self._loaded = False
+        self._read_at: float | None = None  # when the loaded state was asked for
         self._seq = 0
         self._done: set[str] = set()  # idempotency keys already applied
         # (pack, table, writing agent) -> rows; "" for traces, which share one batch
@@ -118,7 +120,12 @@ class LiveTables(FakeTables):
     @locked
     def _load(self) -> None:
         if not self._loaded:
+            asked = time.monotonic()
             self._fold(self._fetch())
+            self._read_at = asked
+
+    def snapshot_age(self) -> float:
+        return float("inf") if self._read_at is None else time.monotonic() - self._read_at
 
     def _fetch(self) -> list[dict]:
         """Every saved row. Network only, no state read or written, so no lock is needed."""
@@ -133,13 +140,27 @@ class LiveTables(FakeTables):
                 needed.add(self._pack("negatives"))
             packs = [p for p in packs if p in needed]
         for pack in packs:
-            for text in self.client.memories(pack, self._anchor(pack)):
+            for text in self._listing(pack):
                 if not text.startswith('{"dv_table"'):
                     continue  # per-observation memories and Meko's own extracted facts
                 envelope = json.loads(text)
                 check_schema_version(envelope["schema_version"])
                 rows += envelope["rows"]
         return rows
+
+    def _listing(self, pack: str) -> list[str]:
+        """One pack's memories. Under a deadline the transport tries once, so a transient
+        failure is retried here, once, if at least as long as it took is still left."""
+        anchor, started = self._anchor(pack), time.monotonic()
+        try:
+            return self.client.memories(pack, anchor)
+        except MekoError as error:
+            left = self.client.remaining()  # None: the transport has already retried
+            if left is None or error.code not in TRANSIENT_CODES:
+                raise
+            if left <= time.monotonic() - started:
+                raise
+            return self.client.memories(pack, anchor)
 
     @locked
     def _fold(self, rows: list[dict]) -> None:

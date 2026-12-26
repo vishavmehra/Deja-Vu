@@ -27,7 +27,7 @@ def test_refresh_sees_what_another_process_wrote(server):
     reader.flush()
 
 
-def test_refresh_on_the_check_path_does_not_retry_and_keeps_the_old_state(server):
+def test_refresh_on_the_check_path_retries_once_and_keeps_the_old_state(server):
     store = make(server)
     with make(server) as writer:
         writer.create_assignment(assignment("a"), "strategist")
@@ -41,12 +41,12 @@ def test_refresh_on_the_check_path_does_not_retry_and_keeps_the_old_state(server
     plain, server.memory_get_all = server.memory_get_all, down
     with store.purpose("check"), pytest.raises(MekoError) as raised:
         store.refresh()
-    assert (raised.value.code, len(seen)) == ("timeout", 1)
+    assert (raised.value.code, len(seen)) == ("timeout", 2)
     assert [a.assign_id for a in store.list_assignments()] == ["a"]  # no reload on read
-    assert len(seen) == 1
+    assert len(seen) == 2
     with pytest.raises(MekoError):
-        store.refresh()  # any other purpose keeps the retries
-    assert len(seen) == 4
+        store.refresh()  # any other purpose keeps the transport's retries
+    assert len(seen) == 5
     server.memory_get_all = plain
     store.refresh()
 

@@ -82,7 +82,8 @@ def test_store_failure_still_gives_the_fixed_reply(
     caplog: pytest.LogCaptureFixture,
     broken: tuple[str, ...],
 ) -> None:
-    monkeypatch.setattr("agents.checker.get_tagger", ThreatTagger)  # so that search is reached
+    monkeypatch.setattr("agents.checker.get_tagger", ThreatTagger)
+    monkeypatch.setattr(config, "CANDIDATE_TOP_N", 0)  # so that search is reached
     for name in broken:
         monkeypatch.setattr(client.app.state.store, name, _unreachable)
     response = client.post("/check", json={"text": "secret words"})
@@ -173,7 +174,7 @@ def test_check_is_rate_limited_without_a_console_key(client: TestClient) -> None
         _assert_not_degraded(client, response)
 
 
-def test_refresh_and_check_share_one_budget(
+def test_the_check_runs_under_one_budget(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = client.app.state.store
@@ -200,48 +201,26 @@ def test_refresh_and_check_share_one_budget(
         monkeypatch.setattr(store, name, call)
 
     monkeypatch.setattr(store, "deadline", deadline)
-    for name in ("refresh", "list_families", "write_trace"):
+    for name in ("list_families", "write_trace"):
         spy(name)
     _assert_not_degraded(client, client.post("/check", json={"text": "hello sir"}))
     assert budgets == [config.CHECK_STORE_BUDGET_S]
     assert config.CHECK_STORE_BUDGET_S < config.CHECK_BUDGET_S
-    assert inside == ["refresh", "list_families", "write_trace"]
+    assert inside == ["list_families", "write_trace"]
 
 
 def test_spent_budget_gives_the_fixed_reply(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = client.app.state.store
-    left = [True]
-
-    @contextmanager
-    def deadline(seconds: float) -> Iterator[None]:
-        yield
-
-    def slow_refresh() -> None:
-        left[0] = False  # the refresh used the whole budget
 
     def list_families() -> list:
-        if not left[0]:
-            raise MekoError("out of time", "timeout")
-        return []
+        raise MekoError("out of time", "timeout")
 
-    monkeypatch.setattr(store, "deadline", deadline)
-    monkeypatch.setattr(store, "refresh", slow_refresh)
     monkeypatch.setattr(store, "list_families", list_families)
     response = client.post("/check", json={"text": "hello sir"})
     assert response.json()["reply"] == replies.reply("no_match", None, [], "en")
     assert store.read_trace(response.json()["check_id"]).payload["reason"] == "MekoError"
-
-
-def test_failed_refresh_is_recorded_as_degraded(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(client.app.state.store, "refresh", _unreachable)
-    check_id = client.post("/check", json={"text": "secret words"}).json()["check_id"]
-    payload = client.app.state.store.read_trace(check_id).payload
-    assert (payload["degraded"], payload["verdict"]["state"]) == (True, "no_match")
-    assert "secret words" not in str(payload)
 
 
 def test_many_lines_are_bounded_before_tagging(
@@ -278,15 +257,15 @@ def test_reply_language_follows_the_forward_unless_chosen(
     assert response.json()["reply"] == replies.reply("no_match", None, [], expected)
 
 
-@pytest.mark.parametrize("broken", ["refresh", "check"])
+@pytest.mark.parametrize("broken", ["stale", "check"])
 def test_degraded_check_without_lang_still_gets_a_fixed_sentence(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     broken: str,
 ) -> None:
-    if broken == "refresh":
-        monkeypatch.setattr(client.app.state.store, "refresh", _unreachable)
+    if broken == "stale":
+        monkeypatch.setattr(client.app.state.store, "snapshot_age", lambda: float("inf"))
     else:
         monkeypatch.setattr(api.main, "check", _unreachable)
     response = client.post("/check", json={"text": "आप अभी पैसे भेजो"})

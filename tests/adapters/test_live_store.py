@@ -75,8 +75,11 @@ class Server:
         self.memories.append((datapack_id, memory_id, text))
         return {"results": [{"id": memory_id, "memory": text}]}
 
-    def memory_get_all(self, datapack_id, page, page_size, **args):
+    def memory_get_all(self, datapack_id, page=1, page_size=100, promoted=False, **args):
         rows = [{"id": i, "data": t} for p, i, t in self.memories if p == datapack_id]
+        if promoted:
+            rows = [r for r in rows if r["id"] in self.promoted]
+            return {"promoted_memories": rows, "total_pages": 1}
         rows.reverse()  # order is not documented, so the store must not rely on it
         pages = max(1, -(-len(rows) // page_size))
         return {"memories": rows[(page - 1) * page_size : page * page_size], "total_pages": pages}
@@ -490,3 +493,15 @@ def test_live_refuses_an_unknown_move_before_sending_the_memory(server):
     with pytest.raises(ValueError):
         store.upsert_edge(edge, "k", "cartographer")
     assert server.memories == [] and store.list_edges() == []
+
+
+def test_a_memory_promoted_before_is_not_written_again(server):
+    """A run that stopped between the promotion and its own save: Meko answers not_found."""
+    store = make(server)
+    store.add_private(obs(), "decoy_01")
+    server.promoted.append(server.memories[-1][1])  # the earlier run's promotion
+    server.memory_promote = lambda memory_ids, **args: {"not_found_ids": memory_ids}
+    added = store.call_counts()["memory_add"]
+    assert store.promote(["o1"], "verifier") == ["o1:shared"]
+    assert store.call_counts()["memory_add"] == added
+    store.flush()

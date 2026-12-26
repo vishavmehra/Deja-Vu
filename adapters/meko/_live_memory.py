@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 
 from adapters.meko._fake_tables import checked, validated
@@ -20,6 +21,16 @@ log = logging.getLogger(__name__)
 # config.CHECK_STORE_BUDGET_S.
 _KB = "knowledge_base"
 PROMOTE_REFUSED = {"datapack_access_denied", "read_only_access", "403"}
+
+
+def _knowledge_score(row: dict) -> float:
+    """Higher is more relevant."""
+    # Confirmed by live call 2026-12-26: knowledge rows carry `rerank_score`; distance was about
+    # 0.999 for every row
+    # VERIFY IN MEKO: that `rerank_score` is documented as the relevance score, and that
+    # `distance`, used only without it, is a cosine distance (lower is closer)
+    rerank = row.get("rerank_score")
+    return float(rerank) if rerank is not None else 1.0 - float(row.get("distance", 1.0))
 
 
 class LiveMemory(LiveTables):
@@ -90,6 +101,10 @@ class LiveMemory(LiveTables):
                     if ids
                     else set()
                 )
+                # Confirmed by live call 2026-12-26: a memory promoted before comes back in
+                # `not_found_ids` (a run that stopped before saving its own record repeats it)
+                if missing:
+                    missing -= self.client.promoted_ids(pack, self._anchor(pack))
             except MekoError as error:
                 # VERIFY IN MEKO: U-01, the codes of a refused promotion (role or datapack)
                 if error.code not in PROMOTE_REFUSED:
@@ -183,8 +198,7 @@ class LiveMemory(LiveTables):
                     source = (row.get("metadata_filters") or {}).get("source")
                     if source == "memory" or text.startswith(('{"dv_table"', '{"dv":')):
                         continue  # a promoted memory or one of our records, not a document
-                    # VERIFY IN MEKO: `distance` is a cosine distance (lower is closer)
-                    score = 1.0 - float(row.get("distance", 1.0))
+                    score = _knowledge_score(row)
                     ref = row.get("document_id") or row["id"]
                     if ref not in hits or score > hits[ref].score:
                         hits[ref] = SearchHit(ref, "knowledge", text, score)
@@ -194,10 +208,7 @@ class LiveMemory(LiveTables):
         self._load()
         hits: dict[str, SearchHit] = {}
         meta: list[SearchMeta] = []
-        for pack in self._packs(datapack):
-            reply = self.client.context_search(
-                pack, self._anchor(pack), query, agent_id, config.MEKO_SEARCH_LIMIT
-            )
+        for pack, reply, knowledge in self._ask(self._packs(datapack), query, agent_id):
             results = reply["results"]
             # Confirmed by live call 2026-12-26: `match_quality` ("low" seen), a string
             # `agent_hint`, an object `token_savings`.
@@ -210,12 +221,6 @@ class LiveMemory(LiveTables):
                     reply.get("token_savings"),
                 )
             )
-            # Confirmed by live call 2026-12-26: context_search's `knowledge_base` bucket was
-            # empty (hint: "some sources failed or were not searched") for a promoted memory
-            # that knowledgebase_search returned. Promoted = shared, so it must be asked too.
-            knowledge = results.get("knowledge_base") or self.client.search_knowledge(
-                pack, self._anchor(pack), query, agent_id, config.MEKO_SEARCH_LIMIT
-            )
             with self._lock:
                 by_memory = {m: o for o, m in self._memory_ids.items()}
                 for bucket, rows in (("memory", results.get("memory")), (_KB, knowledge)):
@@ -225,6 +230,46 @@ class LiveMemory(LiveTables):
                             hits[hit.ref_id] = hit
         self.last_search = tuple(meta)
         return sorted(hits.values(), key=lambda h: -h.score)
+
+    def _ask(
+        self, packs: list[str], query: str, agent_id: str | None
+    ) -> list[tuple[str, dict, list]]:
+        """The network half of a search: (pack, context reply, knowledge rows) of every pack
+        that answered in time, all packs asked at once under the caller's one deadline. A pack
+        that fails or is too slow is left out; raises only when none answered."""
+        # deadline and purpose are per thread, so each worker takes them over
+        left, purpose = self.client.remaining(), self.client.current_purpose
+
+        def one(pack: str) -> tuple[str, dict, list]:
+            with self.client.purpose(purpose), self.client.bounded(left):
+                anchor = self._anchor(pack)
+                reply = self.client.context_search(
+                    pack, anchor, query, agent_id, config.MEKO_SEARCH_LIMIT
+                )
+                # Confirmed by live call 2026-12-26: context_search's `knowledge_base` bucket was
+                # empty (hint: "some sources failed or were not searched") for a promoted memory
+                # that knowledgebase_search returned. Promoted = shared, so it must be asked too.
+                knowledge = reply["results"].get(_KB) or self.client.search_knowledge(
+                    pack, anchor, query, agent_id, config.MEKO_SEARCH_LIMIT
+                )
+                return pack, reply, knowledge
+
+        pool = ThreadPoolExecutor(max_workers=len(packs))
+        futures = [pool.submit(one, pack) for pack in packs]
+        done, _ = wait(futures, timeout=left)
+        pool.shutdown(wait=False)  # a straggler ends on its own HTTP timeout
+        # ponytail: a pack left out can prune its families when there are more than
+        # CANDIDATE_TOP_N (negatives are never pruned); report partial searches if that happens.
+        answered = [f.result() for f in futures if f in done and f.exception() is None]
+        if not answered:
+            for future in futures:
+                if future in done:
+                    raise future.exception()
+            raise MekoError("out of time", "timeout")
+        for future in futures:
+            if future not in done or future.exception() is not None:
+                log.warning("a family search failed or ran out of time")
+        return answered
 
     def _hit(
         self, bucket: str, row: dict, by_memory: dict[str, str], agent_id: str | None
@@ -236,9 +281,7 @@ class LiveMemory(LiveTables):
         else:
             # Confirmed by live call 2026-12-26: a promoted memory's row has `chunk_text` and
             # `metadata_filters` {source: "memory", agent_id, memory_id}
-            # VERIFY IN MEKO: `distance` is a cosine distance (lower is closer). A hybrid match
-            # was seen with distance 1.002 and rerank_score 0.997
-            text, score = row.get("chunk_text", ""), 1.0 - float(row.get("distance", 1.0))
+            text, score = row.get("chunk_text", ""), _knowledge_score(row)
             memory_id = (row.get("metadata_filters") or {}).get("memory_id")
         if text.startswith('{"dv_table"'):
             return None  # a table record, not a search result

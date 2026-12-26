@@ -25,6 +25,9 @@ TOOL_NAMES = (
     "context_search", "memory_add", "memory_search", "memory_get_by_id", "memory_promote",
     "conversation_create", "conversation_add_message", "conversation_list", "artifact_put",
     "artifact_get", "knowledgebase_upload_document", "knowledgebase_search",
+    "memory_get_all", "conversation_get", "conversation_update", "knowledgebase_document_status",
+    "selflearning_status", "selflearning_query_log", "selflearning_shortfalls",
+    "selflearning_verify",
 )  # fmt: skip
 # Same pattern as docs/checklist.md command D-1.
 TOOL_TEXT = re.compile(rf"\b({'|'.join(TOOL_NAMES)}|datapack_[a-z]+)\b|mcp\.mekodata\.ai")

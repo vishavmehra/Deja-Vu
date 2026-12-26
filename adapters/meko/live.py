@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import time
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -96,14 +97,15 @@ class LiveStore(LiveMemory, Store):
         conversation lists). Rows already applied are skipped; unsaved rows are kept.
 
         Under purpose "check" the whole refresh, waiting for the lock included, shares
-        `config.CHECK_STORE_BUDGET_S` with no retries, and raises `MekoError` when it runs out. The
-        read happens outside the lock, so concurrent checks do not queue behind it. A failed
-        refresh leaves the earlier state loaded.
+        `config.CHECK_STORE_BUDGET_S` (or the caller's `deadline`) with no retries, and raises
+        `MekoError` when it runs out. The read happens outside the lock, so concurrent checks do
+        not queue behind it. A failed refresh leaves the earlier state loaded.
         """
         # No cheaper "has anything changed" call is documented: a memory count stays equal
         # when a promotion removes one memory and a write adds one.
-        on_check = self.client.current_purpose == "check"
+        on_check = self.client.current_purpose == "check" and self.client.remaining() is None
         with self.client.bounded(config.CHECK_STORE_BUDGET_S) if on_check else nullcontext():
+            asked = time.monotonic()
             rows = self._fetch()
             wait = self.client.remaining()
             if not self._lock.acquire(timeout=-1 if wait is None else wait):
@@ -111,6 +113,7 @@ class LiveStore(LiveMemory, Store):
             try:
                 self._fold(rows)
                 self._loaded, self._sessions_loaded = True, False
+                self._read_at = max(asked, self._read_at or asked)
             finally:
                 self._lock.release()
 

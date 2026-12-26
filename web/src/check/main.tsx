@@ -8,6 +8,12 @@ import { MAX_TEXT_CHARS, postCheck, type Lang } from "./postCheck";
 
 const COUNT_FROM = MAX_TEXT_CHARS * 0.9; // the counter appears from here
 
+// Static form notices, owner-approved English. Not advice and not replies, so not in core/replies.py.
+const NOTICE_NOT_GENUINE_EN = "This service cannot confirm that any message is genuine.";
+const NOTICE_NOT_GENUINE_HI = "यह सेवा किसी भी संदेश के असली होने की पुष्टि नहीं कर सकती।"; // Hindi approved by the owner, 2026-12-26
+const NOTICE_NO_PERSONAL_EN = "Do not paste real names, account numbers or other personal details.";
+const NOTICE_NO_PERSONAL_HI = "असली नाम, खाता संख्या या अन्य निजी जानकारी यहाँ न चिपकाएँ।"; // Hindi approved by the owner, 2026-12-26
+
 type State = { kind: "idle" } | { kind: "sending"; ack: string } | { kind: "done"; reply: string };
 
 function browserLang(): Lang {
@@ -74,6 +80,11 @@ function Check() {
         <p className="sample">SAMPLE DATA · <span lang="hi">नमूना</span>: nothing is sent or checked</p>
       )}
       <main>
+        {/* Outside the live region and the form: shown before and after every result. */}
+        <p className="note standing">
+          {NOTICE_NOT_GENUINE_EN}
+          <span lang="hi" className="block">{NOTICE_NOT_GENUINE_HI}</span>
+        </p>
         {/* Present before the reply arrives, so a screen reader hears it arrive. */}
         <div aria-live="assertive">
           {/* Rendered exactly as it was received. */}
@@ -93,7 +104,11 @@ function Check() {
                 <span lang="hi">संदेश यहाँ चिपकाएँ</span>
               </label>
             </h1>
-            <textarea id="msg" ref={message} rows={8} required maxLength={MAX_TEXT_CHARS} aria-describedby="count"
+            <p id="privacy" className="note">
+              {NOTICE_NO_PERSONAL_EN}
+              <span lang="hi" className="block">{NOTICE_NO_PERSONAL_HI}</span>
+            </p>
+            <textarea id="msg" ref={message} rows={8} required maxLength={MAX_TEXT_CHARS} aria-describedby="privacy count"
               value={text} onChange={(e) => setText(e.target.value)} />
             {/* Spoken only once the box is full, so typing is not interrupted. */}
             <p id="count" className="count" aria-live={text.length >= MAX_TEXT_CHARS ? "polite" : "off"}>
