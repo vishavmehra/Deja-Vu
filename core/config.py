@@ -202,6 +202,9 @@ GEN_V2_PATTERN_ROUNDS = 3  # writer rounds spent at most to reach that
 GEN_V2_HELDOUT_BRIEFS = 4  # least distinct unseen briefs in a refilled held-out cell
 GEN_V2_PERSONAL_SHARE = 0.15  # most of the genuine lines that may be personal chatter
 GEN_V2_LENGTH_RATIO = 0.93  # no-move median length is brought to this share of the move median
+# Version 2.1 (tools/gen_filter.py, scratch/judge_setb/verdict_v2.md).
+GEN_V21_HAIKU_V2_WEIGHT = 0.5  # `weight` written on haiku writer-v2 lines; the trainer ignores it
+GEN_MIN_TRAIN_CELL = 100  # train-split lines per move and language under which a cell is named
 # US dollars per million tokens (input, output). Claude: claude-api skill, cached 2026-12-10.
 # Nebius: scratch/model_compare.py, 2026-12-26.
 GEN_PRICES_PER_MTOK = {

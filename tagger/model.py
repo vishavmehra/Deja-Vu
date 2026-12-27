@@ -58,6 +58,19 @@ class SentenceEncoder:
         )
 
 
+def fit_unit(x: np.ndarray, y: np.ndarray, seed: int) -> LogisticRegression | float:
+    """One move's logistic unit, or the constant label when `y` has one class."""
+    if y.min() == y.max():
+        return float(y[0])
+    unit = LogisticRegression(
+        alpha=config.TAGGER_HEAD_ALPHA,
+        class_weight="balanced",
+        max_iter=1000,
+        random_state=seed,
+    )
+    return unit.fit(x, y)
+
+
 class MoveTagger:
     """`units[move]` is a fitted classifier, or a constant when training had one class.
 
@@ -95,16 +108,7 @@ class MoveTagger:
         units: dict[Move, LogisticRegression | float] = {}
         for move in MOVES:
             y = np.array([move in moves for _, moves in rows], dtype=int)
-            if y.min() == y.max():
-                units[move] = float(y[0])
-            else:
-                unit = LogisticRegression(
-                    alpha=config.TAGGER_HEAD_ALPHA,
-                    class_weight="balanced",
-                    max_iter=1000,
-                    random_state=seed,
-                )
-                units[move] = unit.fit(x, y)
+            units[move] = fit_unit(x, y, seed)
 
         meta = {
             **(meta or {}),

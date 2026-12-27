@@ -7,6 +7,11 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import GroupKFold, cross_val_predict
+
 from core.taxonomy import MOVES
 from tools.gen_support import HELDOUT, LANGUAGES, NEGATIVES, TRAIN, _read_jsonl, words
 
@@ -43,6 +48,55 @@ def _near(rows: list[dict], limit: float) -> float:
     return _share(hits, len(rows))
 
 
+def _unigram_auc(rows: list[dict]) -> float | None:
+    """Genuine vs scam-side from words alone, out of fold with briefs kept apart."""
+    y = [r["kind"] == "genuine" for r in rows]
+    groups = [r["brief_id"] for r in rows]
+    if len({g for g, side in zip(groups, y, strict=True) if side}) < 3 or all(y):
+        return None
+    x = TfidfVectorizer(token_pattern=r"[^\s.,!?;:।…\-–—\"']+", min_df=2).fit_transform(
+        [r["text"] for r in rows]
+    )
+    model = LogisticRegression(max_iter=1000, alpha=0.2, class_weight="balanced")
+    scores = cross_val_predict(
+        model, x, y, groups=groups, cv=GroupKFold(3), method="predict_proba"
+    )[:, 1]
+    return round(float(roc_auc_score(y, scores)), 3)
+
+
+def _shortcuts(rows: list[dict]) -> dict:
+    """The figures the dataset judge watches, per side and per language."""
+    scam = [r for r in rows if r["kind"] == "move"]
+    timed = [r for r in scam if _TIME & set(words(r["text"]))]
+    base = _share(sum("mv_urgency" in r["moves"] for r in scam), len(scam))
+    given = _share(sum("mv_urgency" in r["moves"] for r in timed), len(timed))
+    genuine = [r for r in rows if r["kind"] == "genuine"]
+    auc, separable, writers = {}, {}, {}
+    for language in LANGUAGES:
+        mine = [r for r in rows if r["language"] == language]
+        side = [r for r in mine if r["kind"] != "genuine"]
+        labels = [not r["moves"] for r in side]
+        auc[language] = (
+            round(float(roc_auc_score(labels, [-len(r["text"]) for r in side])), 3)
+            if len(set(labels)) == 2
+            else None
+        )
+        separable[language] = _unigram_auc(mine)
+        counts = Counter(r["writer"] for r in mine)
+        writers[language] = {w: _share(n, len(mine)) for w, n in sorted(counts.items())}
+    return {
+        "length_auc_none_vs_move": auc,
+        "urgency_given_time_word": given,
+        "urgency_base_rate": base,
+        "urgency_lift": round(given / base, 2) if base else 0.0,
+        "genuine_vs_scam_unigram_auc": separable,
+        "real_name_share_genuine": _share(
+            sum(bool(_ORGS.search(r["text"])) for r in genuine), len(genuine)
+        ),
+        "writer_share": writers,
+    }
+
+
 def measure(folder: Path) -> dict:
     """Main set = train + genuine; the held-out writer is counted separately."""
     rows = _read_jsonl(folder / TRAIN) + _read_jsonl(folder / NEGATIVES)
@@ -74,8 +128,17 @@ def measure(folder: Path) -> dict:
     moves = Counter(min(len(r["moves"]), 3) for r in rows)
     genuine = [r for r in rows if r["kind"] == "genuine"]
     cells = Counter(f"{m}|{r['language']}" for r in rows for m in (r["moves"] or [r["kind"]]))
+    train_split = Counter(
+        f"{m}|{r['language']}"
+        for r in _read_jsonl(folder / "tagger" / "train.jsonl")
+        for m in r["moves"]
+    )
     return {
         "lines": len(rows),
+        **_shortcuts(rows),
+        "train_split_cells": {
+            f"{m}|{g}": train_split[f"{m}|{g}"] for m in MOVES for g in LANGUAGES
+        },
         "moves_per_line": {str(n): _share(moves[n], len(rows)) for n in range(4)},
         "median_length": lengths,
         "time_word_share": {

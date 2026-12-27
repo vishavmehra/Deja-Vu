@@ -9,6 +9,7 @@ data/seed (write it with `python -m tools.make_seed_set`). An optional <data>/me
 names the set; it is stored in the head with the line counts.
 
     python -m tagger.train [--data DIR] [--seed 7] [--out models/tagger_head.joblib]
+                           [--serve-aware [--calibration platt|isotonic]]
 """
 
 import argparse
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from core.taxonomy import MOVES
 from tagger.model import HEAD_PATH, Encoder, MoveTagger, SentenceEncoder
+from tagger.served import train_served
 
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -38,10 +40,11 @@ def _files(data: Path, split: str) -> list[Path]:
     return sorted(p for p in folder.glob("*") if p.suffix in (".json", ".jsonl"))
 
 
-def load_split(data: Path, split: str) -> list[tuple[str, set[str]]]:
-    """(text, moves) for every unquoted turn that is not the target's."""
+def _turns(data: Path, split: str) -> list[tuple[str, str, set[str]]]:
+    """(group, text, moves) for every unquoted turn that is not the target's. The group is the
+    brief the turn was written from, else the record it came in."""
     refuse_test_split(data)
-    rows: list[tuple[str, set[str]]] = []
+    rows: list[tuple[str, str, set[str]]] = []
     for path in _files(data, split):
         refuse_test_split(path)
         content = path.read_text(encoding="utf-8")
@@ -50,15 +53,26 @@ def load_split(data: Path, split: str) -> list[tuple[str, set[str]]]:
         else:
             loaded = json.loads(content)
             records = loaded if isinstance(loaded, list) else [loaded]
-        for record in records:
+        for number, record in enumerate(records):
+            group = str(record.get("brief_id") or f"{path.name}:{number}")
             for turn in record.get("turns", [record]):
                 if turn.get("speaker") == "target" or turn.get("quoted"):
                     continue
                 moves = set(turn["moves"])
                 if unknown := moves - set(MOVES):
                     raise ValueError(f"{path}: unknown move(s) {sorted(unknown)}")
-                rows.append((turn["text"], moves))
+                rows.append((group, turn["text"], moves))
     return rows
+
+
+def load_split(data: Path, split: str) -> list[tuple[str, set[str]]]:
+    """(text, moves) for every unquoted turn that is not the target's."""
+    return [(text, moves) for _, text, moves in _turns(data, split)]
+
+
+def load_groups(data: Path, split: str) -> list[str]:
+    """The group of each row of `load_split`, in the same order."""
+    return [group for group, _, _ in _turns(data, split)]
 
 
 def default_data(root: Path = _REPO / "data") -> Path:
@@ -90,16 +104,39 @@ def train_from(data: Path, encoder: Encoder, seed: int) -> MoveTagger:
     return tagger
 
 
+def train_served_from(data: Path, encoder: Encoder, seed: int, calibration: str) -> MoveTagger:
+    """As `train_from`, serve-aware: train and calib lines fitted together (tagger/served.py)."""
+    rows = load_split(data, "train") + load_split(data, "calib")
+    if not rows:
+        raise ValueError(f"no training turns under {data}")
+    groups = load_groups(data, "train") + load_groups(data, "calib")
+    tagger = train_served(encoder, rows, groups, seed, calibration, _meta(data))
+    print(f"serve-aware, {calibration}: {len(rows)} train+calib turns")
+    print(f"calibrated moves: {len(tagger.calibrators)}/{len(MOVES)}")
+    return tagger
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train the move tagger head.")
     parser.add_argument("--data", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--out", type=Path, default=HEAD_PATH)
+    parser.add_argument("--serve-aware", action="store_true", help="trial; see tagger/served.py")
+    parser.add_argument("--calibration", choices=("platt", "isotonic"), default=None)
     args = parser.parse_args(argv)
+    if args.calibration and not args.serve_aware:
+        parser.error("--calibration needs --serve-aware")
+    if args.serve_aware and args.out.resolve() == HEAD_PATH.resolve():
+        parser.error("--serve-aware is a trial: give --out a file other than the shipped head")
     data = args.data or default_data()
     refuse_test_split(data)
     print(f"training data: {data}")
-    train_from(data, SentenceEncoder(), args.seed).save(args.out)
+    if args.serve_aware:
+        calibration = args.calibration or "platt"
+        tagger = train_served_from(data, SentenceEncoder(), args.seed, calibration)
+    else:
+        tagger = train_from(data, SentenceEncoder(), args.seed)
+    tagger.save(args.out)
     print(f"saved {args.out}")
 
 
