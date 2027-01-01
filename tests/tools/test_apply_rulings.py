@@ -32,21 +32,27 @@ def test_added_steps_are_inserted_and_labels_follow_their_turns() -> None:
     assert [(m["step"], m["moves"]) for m in moves] == [(1, PROP), (2, RAPPORT)]
 
 
-def _answers(tmp_path, **given):
+def _answers(tmp_path, head=None, **given):
     rulings = [
         {"id": r, "option_a": f"yes {r}", "option_b": f"no {r}", "recommend": "x",
          "owner_answer": given.get(r)}
         for r in ar.PROVISIONAL
     ]  # fmt: skip
     path = tmp_path / "answers.json"
-    path.write_text(json.dumps({"rulings": rulings}), "utf-8")
+    path.write_text(json.dumps((head or {}) | {"rulings": rulings}), "utf-8")
     return path
 
 
 def test_answers_file(tmp_path) -> None:
     assert ar.read_answers(_answers(tmp_path)) == (set(), "provisional")
     every = {r: ar.PROVISIONAL[r] for r in ar.PROVISIONAL} | {"R1": "b", "R3": "yes R3"}
-    assert ar.read_answers(_answers(tmp_path, **every)) == ({"R1", "R3"}, "owner")
+    owner = {"answered_by": "owner", "answered_on": "2027-01-02"}
+    said = ar.read_answers(_answers(tmp_path, owner, **every))
+    assert said == ({"R1", "R3"}, "owner, 2027-01-02")
+    # every answer filled in, but the file does not say the owner gave them
+    assert ar.read_answers(_answers(tmp_path, **every))[1] == "provisional"
+    one_missing = every | {"R9": None}
+    assert ar.read_answers(_answers(tmp_path, owner, **one_missing))[1] == "provisional"
     with pytest.raises(ValueError):
         ar.read_answers(_answers(tmp_path, R1="maybe"))
 

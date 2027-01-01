@@ -1,9 +1,11 @@
 """Merge the judged real-case files into one evaluation set under one set of ruling answers.
 
-Run: python -m tools.apply_rulings [--answers <rulings.json>] [--out <dir>]
+Run: python -m tools.apply_rulings [--answers <answers.json>] [--out <dir>]
 The answers file has the shape of data/raw/public_reports_rulings.json: fill `owner_answer`
 with "a", "b" or the option's text in a copy. A null answer keeps the provisional one and
-marks the output provisional. Inputs are only read; no network, no model call.
+the output is "provisional" unless the file says
+`answered_by: "owner"`, gives `answered_on` and answers every ruling: then "owner, <date>".
+Inputs are only read; no network, no model call.
 """
 
 from __future__ import annotations
@@ -18,10 +20,11 @@ from pathlib import Path
 from core.types import SCHEMA_VERSION
 
 RAW = Path(__file__).resolve().parents[1] / "data" / "raw"
-STAMP = "20261227"
-SET_NAME = f"public_reports_set_v4-{STAMP}.jsonl"
-HELD_NAME = f"public_reports_heldout_unverified_v4-{STAMP}.jsonl"
-REPORT_NAME = "public_reports_set_v4_report.json"
+STAMP = "20261227"  # of the input files
+ANSWERS = RAW / "public_reports_rulings_answers-20270102.json"
+SET_NAME = "public_reports_set_v5-20270102.jsonl"
+HELD_NAME = "public_reports_heldout_unverified_v5-20270102.jsonl"
+REPORT_NAME = "public_reports_set_v5_report.json"
 # The provisional answer of each ruling, as the side of the rulings file it is.
 PROVISIONAL = dict(zip((f"R{n}" for n in range(1, 10)), "aabaaabab", strict=True))
 FLAGS = ("thin", "romance_opening", "script_prefix", "variant", "second_hand")
@@ -36,9 +39,13 @@ def _json(path: Path) -> dict:
 
 
 def read_answers(path: Path) -> tuple[set[str], str]:
-    """(rulings answered against the provisional side, "provisional" or "owner")."""
-    flipped, status = set(), "owner"
-    for ruling in _json(path)["rulings"]:
+    """(rulings answered against the provisional side, "provisional" or "owner, <date>")."""
+    data = _json(path)
+    status = "provisional"
+    if data.get("answered_by") == "owner" and data.get("answered_on"):
+        status = f"owner, {data['answered_on']}"
+    flipped = set()
+    for ruling in data["rulings"]:
         rid, answer = ruling["id"], ruling.get("owner_answer")
         if answer is None:
             status = "provisional"
@@ -289,7 +296,12 @@ def _report(records, used_labels, excluded, not_applied, skipped, flipped, statu
     return {
         "schema_version": SCHEMA_VERSION,
         "data": "real cases reconstructed from public Indian news reports; move labels suggested "
-        "by a model, not checked by a person",
+        "by a model, not checked by a person; "
+        + (
+            f"labelling rulings answered by the owner on {status.removeprefix('owner, ')}"
+            if status.startswith("owner, ")
+            else f"rulings {status}"
+        ),
         "rulings": status,
         "reversed_from_provisional": sorted(flipped),
         "records": len(records),
@@ -322,7 +334,7 @@ def write(out: Path, records: list[dict], held: list[dict], report: dict) -> Non
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--answers", type=Path, default=RAW / "public_reports_rulings.json")
+    parser.add_argument("--answers", type=Path, default=ANSWERS)
     parser.add_argument("--out", type=Path, default=RAW)
     args = parser.parse_args(argv)
     flipped, status = read_answers(args.answers)

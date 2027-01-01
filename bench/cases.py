@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -168,11 +169,19 @@ def report(labels: str, cases: Sequence[Case], left_out: Sequence[str] = ()) -> 
     publisher = evaluate(cases, groups, publisher_out=True)
     names = sorted({c.publisher for c in cases})
     per_move: Counter = Counter(m for c in cases for s in c.steps for m in s)
+    data = data_line(cases)
+    if found := re.search(r"rulings owner, (\d{4}-\d\d-\d\d)", labels):
+        data = (
+            "real cases reconstructed from public Indian news reports; move labels suggested "
+            "by a model, not checked by a person; "
+            f"labelling rulings answered by the owner on {found[1]}"
+        )
+    elif "rulings provisional" in labels:
+        data += "; rulings provisional"
     return {
         "result_kind": RESULT_KIND,
         "source": "real",
-        "data": data_line(cases)
-        + ("; rulings provisional" if "rulings provisional" in labels else ""),
+        "data": data,
         "labels": labels,
         "left_out": list(left_out),
         "cases": len(cases),

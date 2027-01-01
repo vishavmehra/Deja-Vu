@@ -10,6 +10,10 @@ names the set; it is stored in the head with the line counts.
 
     python -m tagger.train [--data DIR] [--seed 7] [--out models/tagger_head.joblib]
                            [--serve-aware [--calibration platt|isotonic]]
+    python -m tagger.train --verify HEAD
+
+Training is deterministic. Each head gets `<head>.provenance.json` (tagger/provenance.py);
+--verify retrains from that record and fails unless the head comes out exactly the same.
 """
 
 import argparse
@@ -17,7 +21,9 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+from core import config
 from core.taxonomy import MOVES
+from tagger import provenance
 from tagger.model import HEAD_PATH, Encoder, MoveTagger, SentenceEncoder
 from tagger.served import train_served
 
@@ -116,6 +122,32 @@ def train_served_from(data: Path, encoder: Encoder, seed: int, calibration: str)
     return tagger
 
 
+def verify(head: Path, encoder: Encoder) -> bool:
+    """Retrain from the head's provenance record; True when the result is exactly the head."""
+    recorded = provenance.read(head)
+    data = _REPO / recorded["data"]  # an absolute recorded path stays absolute
+    refuse_test_split(data)
+    args, seed = recorded["args"], recorded["seed"]
+    if args["serve_aware"]:
+        again = train_served_from(data, encoder, seed, args["calibration"])
+    else:
+        again = train_from(data, encoder, seed)
+    # Informative only: an unrelated edit to a recorded file need not change the head.
+    for name in provenance.changed(recorded, provenance.record(head, data, seed, args)):
+        print(f"changed since training: {name}")
+    saved = MoveTagger.load(head, encoder)
+    wrong = provenance.differences(saved, again)
+    texts = [t for split in provenance.SPLITS for t, _ in load_split(data, split)]
+    pairs = zip(saved.tag_many(texts), again.tag_many(texts), strict=True)
+    decisions = sum(
+        (a[m] > config.TAG_MIN) != (b[m] > config.TAG_MIN) for a, b in pairs for m in MOVES
+    )
+    print(f"decisions that differ: {decisions} of {len(texts) * len(MOVES)}")
+    ok = not wrong and decisions == 0
+    print(f"{head}: " + ("reproduced exactly" if ok else f"NOT reproduced: {', '.join(wrong)}"))
+    return ok
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train the move tagger head.")
     parser.add_argument("--data", type=Path, default=None)
@@ -123,7 +155,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--out", type=Path, default=HEAD_PATH)
     parser.add_argument("--serve-aware", action="store_true", help="trial; see tagger/served.py")
     parser.add_argument("--calibration", choices=("platt", "isotonic"), default=None)
+    parser.add_argument("--verify", type=Path, metavar="HEAD", help="retrain and compare")
     args = parser.parse_args(argv)
+    if args.verify:
+        if not verify(args.verify, SentenceEncoder()):
+            raise SystemExit(1)
+        return
     if args.calibration and not args.serve_aware:
         parser.error("--calibration needs --serve-aware")
     if args.serve_aware and args.out.resolve() == HEAD_PATH.resolve():
@@ -131,12 +168,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     data = args.data or default_data()
     refuse_test_split(data)
     print(f"training data: {data}")
+    calibration = (args.calibration or "platt") if args.serve_aware else "isotonic"
     if args.serve_aware:
-        calibration = args.calibration or "platt"
         tagger = train_served_from(data, SentenceEncoder(), args.seed, calibration)
     else:
         tagger = train_from(data, SentenceEncoder(), args.seed)
     tagger.save(args.out)
+    options = {"serve_aware": args.serve_aware, "calibration": calibration}
+    provenance.write(args.out, data, args.seed, options)
     print(f"saved {args.out}")
 
 
