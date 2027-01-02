@@ -17,17 +17,19 @@ from typing import Protocol
 
 from adapters.meko.records import EdgeRow, StartRow
 from adapters.meko.store import MekoError, Store
-from core import config, replies
+from core import config, replies, rules
 from core.align import align
 from core.lang import detect_lang
 from core.script_model import Counts, from_rows
 from core.types import SCHEMA_VERSION, Move, Turn, Verdict, to_dict
+from tagger import split
 from tagger.model import get_tagger
 from tagger.normalise import normalise
 
 AGENT_ID = "checker"
 GENUINE_CLASS = "genuine"  # `family.scam_class` of a genuine-contact (hard-negative) model
 _DEFAULT_LANG = "en"
+_STRENGTH = {"no_match": 0, "near_match": 1, "match": 2}
 
 log = logging.getLogger(__name__)
 
@@ -97,20 +99,20 @@ def _verdict(
         previous, mark = mark, time.perf_counter()
         stage_ms[stage] = round((mark - previous) * 1000, 1)
 
-    lines = [line for raw in text.splitlines() if (line := normalise(raw))]
+    pairs = [(raw, line) for raw in text.splitlines() if (line := normalise(raw))]
+    raws = [raw for raw, _ in pairs]  # the rules read the line as written, in step with `lines`
+    lines = [line for _, line in pairs]
     line_count = len(lines)
     if line_count > config.CHECK_MAX_LINES:  # bound the tagging work without dropping text
         last = config.CHECK_MAX_LINES - 1
+        raws[last:] = [" ".join(raws[last:])]
         lines[last:] = [" ".join(lines[last:])]
     tagged = []
     if lines:
         tagger = tagger or get_tagger()
         tagged = tagger.tag_many(lines, max_sentences=config.CHECK_MAX_SENTENCES)
-    turns = [
-        # `text` stays empty: alignment does not need it, so it goes no further than the tagger.
-        Turn("unknown", "", lang, {m: p for m, p in probs.items() if p > config.TAG_MIN})
-        for probs in tagged
-    ]
+    scores, unasserted, layer = _rule_layer(raws, tagged, tagger, check_id)
+    turns = _turns(scores, lang)
     seen = sorted({m for turn in turns for m in turn.moves})
     lap("tag")
 
@@ -141,14 +143,23 @@ def _verdict(
     scam_counts = _shared_counts(edges, starts, candidates, classes)
     genuine_counts = _shared_counts(edges, starts, genuine, classes)  # never pruned
     lap("counts")
+
     # By default the lines of one pasted chat are in the order written; a lone line is unordered.
-    verdict = align(
-        turns,
-        dict.fromkeys(scam_counts.edges, scam_counts),
-        dict.fromkeys(genuine_counts.edges, genuine_counts),
-        order_known=order_known,
-        check_id=check_id,
-    )
+    def judge(fragment: list[Turn]) -> Verdict:
+        return align(
+            fragment,
+            dict.fromkeys(scam_counts.edges, scam_counts),
+            dict.fromkeys(genuine_counts.edges, genuine_counts),
+            order_known=order_known,
+            check_id=check_id,
+        )
+
+    verdict = judge(turns)
+    # An assertion never lowers a verdict: the stronger state wins, a tie keeps the asserted one.
+    if unasserted is not None and verdict.state != "match":
+        other = judge(_turns(unasserted, lang))
+        if _STRENGTH[other.state] > _STRENGTH[verdict.state]:
+            verdict = other
     if money_moved:  # the key of the reply actually shown
         verdict = replace(verdict, reply_key="reply_money_moved")
 
@@ -184,6 +195,7 @@ def _verdict(
             "top_tie": len(top) == 2 and math.isclose(*top, rel_tol=0.0, abs_tol=1e-9),
             "evidence_sessions": sessions,  # behind the best-scoring scam family
             "moves": [turn.moves for turn in turns],
+            **layer,
             "lines": line_count,  # over CHECK_MAX_LINES the tail was tagged as one line
             "stage_ms": stage_ms,
             "candidates": sorted(scam_counts.edges),
@@ -197,6 +209,87 @@ def _verdict(
         },
     )
     return verdict
+
+
+def _turns(scores: list[dict[Move, float]], lang: str) -> list[Turn]:
+    # `text` stays empty: alignment does not need it, so it goes no further than the tagger.
+    return [
+        Turn("unknown", "", lang, {m: p for m, p in probs.items() if p > config.TAG_MIN})
+        for probs in scores
+    ]
+
+
+def _rule_layer(
+    raws: list[str], tagged: list[dict[Move, float]], tagger: Tagger | None, check_id: str
+) -> tuple[list[dict[Move, float]], list[dict[Move, float]] | None, dict]:
+    """The text rules of `core.rules`, between tagging and alignment.
+
+    Returns the scores after the rules, the same without the assertions (None when no rule
+    asserted) and the trace fields, which hold no forwarded text."""
+    trace: dict = {}
+    try:
+        found = [rules.apply(split.sentences(raw)) for raw in raws]
+    except Exception as error:  # a broken rule must not turn the check into a degraded one
+        name = type(error).__name__
+        log.warning("%s:%s:%s", check_id, "rules_error", name)
+        found, trace["rules_error"] = [], name
+    scores = [dict(probs) for probs in tagged]
+    hits = [
+        (i, move, rule_id, rest)
+        for i, line in enumerate(found)
+        for move, (rule_id, rest) in line.suppressed.items()
+    ]
+    # Suppression: one move on one line, rescored on the line without the rule's sentences.
+    todo = [
+        (i, move, normalise(rest))
+        for i, move, _, rest in hits
+        if scores[i].get(move, 0.0) > config.TAG_MIN
+    ]
+    remainders = [rest for *_, rest in todo if rest]
+    rescored = iter(
+        tagger.tag_many(remainders, max_sentences=config.CHECK_MAX_SENTENCES) if remainders else []
+    )
+    for i, move, rest in todo:
+        new = next(rescored).get(move, 0.0) if rest else 0.0
+        scores[i][move] = min(scores[i][move], new)
+    asserted = [
+        (i, move, rule_id)
+        for i, line in enumerate(found)
+        for move, rule_id in line.asserted.items()
+    ]
+    for i, move, _ in asserted:
+        scores[i][move] = max(scores[i].get(move, 0.0), config.RULE_ASSERTED_P)
+    # Guard (all lines): a forward that still asks for money or threatens keeps every score.
+    lowered = any(scores[i][move] <= config.TAG_MIN for i, move, _ in todo)
+    present = {m for probs in scores for m, p in probs.items() if p > config.TAG_MIN}
+    guard = lowered and not rules.suppression_stands(present)
+    if guard:
+        for i, move, _ in todo:
+            scores[i][move] = tagged[i][move]
+    unasserted = None
+    if asserted:
+        unasserted = [dict(probs) for probs in scores]
+        for i, move, _ in asserted:
+            unasserted[i][move] = tagged[i].get(move, 0.0)
+    fired = [
+        {
+            "line": i,
+            "rule": rule_id,
+            "move": move,
+            "changed": tagged[i].get(move, 0.0) > config.TAG_MIN >= scores[i].get(move, 0.0),
+        }
+        for i, move, rule_id, _ in hits
+    ] + [
+        {
+            "line": i,
+            "rule": rule_id,
+            "move": move,
+            "changed": tagged[i].get(move, 0.0) <= config.TAG_MIN,
+        }
+        for i, move, rule_id in asserted
+    ]
+    trace["rules"] = {"version": rules.RULES_VERSION, "guard": guard, "fired": fired}
+    return scores, unasserted, trace
 
 
 def trace_degraded(

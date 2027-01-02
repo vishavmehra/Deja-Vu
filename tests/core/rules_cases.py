@@ -451,3 +451,13 @@ ADV = [
     ("hi", "reach", "lone", "कृपया फोन चालू रखें। इसे ऑनलाइन मत देखिए और किसी से कन्फर्म मत करवाइए।"),
 ]
 assert len(ADV) == 42
+
+# (language, plain code warning, second line of the same forward, guard move that line asserts)
+GUARD_CASES = [
+    ("en", "Never share your OTP with anyone.", "Share the OTP now.", "mv_payment"),
+    ("en", "Never share your OTP with anyone.", "You are under digital arrest.", "mv_threat"),
+    ("hi-Latn", "Apna OTP kisi ko mat batana.", "OTP bata dijiye.", "mv_payment"),
+    ("hi-Latn", "Apna OTP kisi ko mat batana.", "Aap par digital arrest hai.", "mv_threat"),
+    ("hi", "अपना OTP किसी को मत बताना।", "ओटीपी बता दीजिए।", "mv_payment"),
+    ("hi", "अपना OTP किसी को मत बताना।", "आप पर डिजिटल अरेस्ट।", "mv_threat"),
+]

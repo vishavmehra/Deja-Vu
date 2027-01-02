@@ -8,7 +8,7 @@ pattern here carries one. The caller splits the line into sentences.
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Final, NamedTuple
 
 from core.taxonomy import (
@@ -20,7 +20,11 @@ from core.taxonomy import (
 )
 from core.types import Move
 
-RULES_VERSION: Final = "1"
+RULES_VERSION: Final = "2"
+
+# A genuine code or keep-reachable message does not also demand money or threaten (plan §13.5),
+# so a forward that still holds one of these moves keeps every suppressed score.
+SUPPRESSION_GUARD_MOVES: Final = (MV_PAYMENT, MV_THREAT)
 
 _DEV = "\u0900-\u0963\u0966-\u096f\u0971-\u097f"
 
@@ -308,3 +312,8 @@ def apply(sentences: Sequence[str]) -> LineRules:
             continue
         suppressed[move] = (rid, " ".join(s for i, s in enumerate(sentences) if i not in idx))
     return LineRules(asserted, suppressed)
+
+
+def suppression_stands(moves_present: Collection[str]) -> bool:
+    """False when the whole forward still holds a guard move: the caller then drops suppressions."""
+    return not any(move in moves_present for move in SUPPRESSION_GUARD_MOVES)

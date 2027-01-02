@@ -25,6 +25,9 @@ CHECK_MAX_LINES = 20
 # Most sentences the checker tags on top of the whole lines (tagger/split.py); later sentences
 # are seen only inside their whole line. The learning plane keeps the larger default.
 CHECK_MAX_SENTENCES = 32
+# Probability recorded for a move a text rule asserts (core/rules.py). Anything above TAG_MIN
+# counts as present; this is not a gate.
+RULE_ASSERTED_P = 0.99
 DV_CHECK_PER_MINUTE = 10  # global cap on checks per minute, per process (env override in api/)
 DV_CHECK_PER_DAY = 40  # global cap on checks per day; resets on restart (env override in api/)
 DV_CHECK_PER_CLIENT_MINUTE = 5  # cap per client per minute, below the global cap (env override)
@@ -133,6 +136,16 @@ BENCH_QUICK_DECOYS = 5  # most parallel decoys in a --quick run
 BENCH_EVAL_PER_FAMILY = 40  # evaluation conversations per scam family
 BENCH_QUICK_EVAL_PER_FAMILY = 10  # the same in a --quick run
 BENCH_POOLED_NEIGHBOURS = 10  # pooled baseline: turns whose successors vote
+# Quota ledger of live benchmark cells (scratch/plan_reduced_bench.md 2 and 4). A "turn" is one
+# conversation_add_message call (one saved chat), not one chat message.
+BENCH_LEDGER_TURN_CAP = 600  # metered turns the benchmark may spend, all cells together
+BENCH_LEDGER_MEMORY_ADD_CAP = 6300  # memory adds, likewise
+BENCH_CELL_TURNS = 50  # planned turns of one cell of 36 chats
+BENCH_CELL_MEMORY_ADDS = 650  # planned memory adds of one cell
+BENCH_LEDGER_HEADROOM = 1.3  # cells of room needed under both caps before a cell starts
+BENCH_CELL_CHATS = 36  # chats of a full-size cell; a smaller run (a pilot) is not measured
+BENCH_MEASURED_TURN_FACTOR = 1.15  # margin on the turns of the first complete cell
+BENCH_MEASURED_MEMORY_ADD_FACTOR = 1.25  # margin on its memory adds
 BENCH_RAW_TRANSCRIPTS = 3  # raw-transcript baseline: transcripts put in front of the model
 BENCH_TAG_RUNS = 200  # tagger latency samples (performance.md 6)
 BENCH_CHECK_RUNS = 20  # timed checks; performance.md 6.2 asks for at least 20

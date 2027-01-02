@@ -4,6 +4,7 @@ The families are tiny hand-made models and the tagger is a keyword fake.
 """
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -271,7 +272,8 @@ def test_the_order_flag_reaches_align(monkeypatch, options, expected):
 
     monkeypatch.setattr(checker, "align", spy)
     _run(f"{ARREST}\n{BANK}", _store(), **options)
-    assert seen == [expected]
+    # align may run twice when a rule asserts a move, so every call must carry the flag
+    assert seen and set(seen) == {expected}
 
 
 def test_a_failed_candidate_search_scores_every_family(monkeypatch):
@@ -304,3 +306,102 @@ def test_search_runs_only_when_there_are_too_many_families(limit, searched, note
     _run(ARREST, store)
     payload = store.read_trace("c1").payload
     assert (len(calls), payload["search"]) == (searched, noted)
+
+
+# --- the rule layer (core/rules.py) ---
+
+CODE_WARNING = "Never share your OTP with anyone."
+
+
+class Keywords:
+    """A move for every keyword found in the text, at 0.95."""
+
+    table = {"otp": ISO, "secret": ISO, "family": ISO, "money": PAY}
+
+    def tag_many(self, texts, max_sentences=None):
+        return [{m: 0.95 for k, m in self.table.items() if k in t.lower()} for t in texts]
+
+
+def _checked(text: str, **kw) -> dict:
+    store = _store()
+    check(text, "en", store, check_id="c1", tagger=Keywords(), **kw)
+    return store.read_trace("c1").payload
+
+
+def _fired(payload: dict) -> list[tuple]:
+    return [(f["line"], f["rule"], f["changed"]) for f in payload["rules"]["fired"]]
+
+
+def test_a_code_warning_alone_is_suppressed(monkeypatch):
+    payload = _checked(CODE_WARNING)
+    assert payload["verdict"]["state"] == "no_match"
+    assert _fired(payload) == [(0, "ru_code_warning", True)]
+    assert payload["moves"] == [{}] and payload["rules"]["guard"] is False
+    empty = checker.rules.LineRules({}, {})
+    monkeypatch.setattr(checker.rules, "apply", lambda sentences: empty)
+    assert _checked(CODE_WARNING)["verdict"]["state"] == "match"  # the rule made the difference
+
+
+def test_a_payment_demand_in_the_forward_stops_the_suppression():
+    payload = _checked(f"{CODE_WARNING}\nSend the money now.", order_known=False)
+    assert payload["verdict"]["state"] == "match"
+    assert payload["rules"]["guard"] is True
+    assert _fired(payload) == [(0, "ru_code_warning", False)]
+    assert ISO in payload["moves"][0]
+
+
+@pytest.mark.parametrize(
+    "rest", ["Do not tell your family about this call.", "Keep this secret from your family."]
+)
+def test_the_rest_of_the_line_keeps_the_move(rest):
+    payload = _checked(f"{CODE_WARNING} {rest}")
+    assert payload["verdict"]["state"] == "match"
+    assert ISO in payload["moves"][0]
+
+
+def test_an_assertion_never_lowers_a_verdict(monkeypatch):
+    real = checker.align
+    calls = []
+
+    def align(turns, *args, **kwargs):
+        calls.append(turns)
+        verdict = real(turns, *args, **kwargs)
+        if any(PAY in t.moves for t in turns):  # as if the asserted move scored lower
+            return replace(verdict, state="no_match", family_id=None, next_moves=[])
+        return verdict
+
+    monkeypatch.setattr(checker, "align", align)
+    payload = _checked("Keep this secret. Share the OTP with me.")
+    assert len(calls) == 2
+    assert _fired(payload) == [(0, "ru_code_demand", True)]
+    assert payload["moves"][0][PAY] == config.RULE_ASSERTED_P
+    assert payload["verdict"]["state"] == "match"
+
+
+def test_a_failing_rule_layer_keeps_the_tagger_verdict(monkeypatch, caplog):
+    def fail(sentences):
+        raise ValueError(sentences[0])
+
+    monkeypatch.setattr(checker.rules, "apply", fail)
+    payload = _checked(CODE_WARNING)
+    assert payload["verdict"]["state"] == "match"
+    assert payload["rules_error"] == "ValueError" and "degraded" not in payload
+    assert payload["rules"]["fired"] == []
+    assert "ValueError" in caplog.text and "Never share" not in caplog.text
+
+
+def test_raw_and_tagged_lines_stay_in_step_past_an_empty_line():
+    payload = _checked(f"Hello sir\n   \n{CODE_WARNING}")
+    assert _fired(payload) == [(1, "ru_code_warning", True)]
+
+
+def test_raw_and_tagged_lines_stay_in_step_in_the_joined_overflow():
+    payload = _checked("Hello.\n" * config.CHECK_MAX_LINES + CODE_WARNING)
+    assert _fired(payload) == [(config.CHECK_MAX_LINES - 1, "ru_code_warning", True)]
+    assert payload["verdict"]["state"] == "no_match"
+
+
+def test_the_rule_trace_holds_no_text_from_the_forward():
+    dumped = json.dumps(_checked(f"{CODE_WARNING} Keep this secret from your family."))
+    for word in ("share", "secret", "OTP", "anyone"):
+        assert word not in dumped

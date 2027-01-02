@@ -49,6 +49,7 @@ BALANCE = {
 # Not in balance.md: learning-plane, tagger and benchmark values moved into core/config.py.
 LIMITS = {
     "DECOY_MAX_TURNS": 30,
+    "RULE_ASSERTED_P": 0.99,
     "MAX_QUOTED_CHARS": 2000,
     "HISTORY_TURNS": 8,
     "DECOY_REPLY_ATTEMPTS": 2,

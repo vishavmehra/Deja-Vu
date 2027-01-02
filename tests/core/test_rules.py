@@ -8,7 +8,14 @@ import pytest
 from core import rules
 from core.taxonomy import MOVES
 from tagger.split import sentences
-from tests.core.rules_cases import ADV, CASES, MUST_FIRE, MUST_NOT_FIRE, SLOW_LINES
+from tests.core.rules_cases import (
+    ADV,
+    CASES,
+    GUARD_CASES,
+    MUST_FIRE,
+    MUST_NOT_FIRE,
+    SLOW_LINES,
+)
 
 LINES = [
     (rule_id, lang, line, fires)
@@ -38,7 +45,7 @@ def test_rule_fires_only_where_it_should(rule_id: str, lang: str, line: str, fir
 
 
 def test_rule_table_is_well_formed():
-    assert rules.RULES_VERSION == "1"
+    assert rules.RULES_VERSION == "2"
     for rule_id, rule in rules.RULES.items():
         assert rule_id == rule.rule_id
         assert re.fullmatch(r"ru_[a-z_]+", rule_id)
@@ -118,3 +125,31 @@ def test_no_quantifier_bound_was_eaten_by_an_f_string():
     found = [v for v in [*vars(rules).values(), *rules._R.values()] if isinstance(v, re.Pattern)]
     assert found
     assert not [p.pattern for p in found if "(0," in p.pattern]
+
+
+@pytest.mark.parametrize(
+    ("moves", "stands"),
+    [
+        (set(), True),
+        ({"mv_authority", "mv_urgency", "mv_isolate"}, True),
+        ({"mv_isolate", "mv_payment"}, False),
+        ({"mv_threat"}, False),
+    ],
+)
+def test_suppression_stands_unless_a_guard_move_is_present(moves: set[str], stands: bool):
+    assert rules.suppression_stands(moves) is stands
+
+
+def test_guard_moves_are_taxonomy_moves():
+    assert rules.SUPPRESSION_GUARD_MOVES == ("mv_payment", "mv_threat")
+    assert set(rules.SUPPRESSION_GUARD_MOVES) <= set(MOVES)
+
+
+@pytest.mark.parametrize(("lang", "warning", "demand", "move"), GUARD_CASES)
+def test_guard_on_a_forwarded_code_warning(lang: str, warning: str, demand: str, move: str):
+    plain = rules.apply(sentences(warning))
+    assert "mv_isolate" in plain.suppressed, lang
+    assert rules.suppression_stands(plain.asserted), lang
+    other = rules.apply(sentences(demand))
+    assert move in other.asserted, lang
+    assert not rules.suppression_stands({*plain.asserted, *other.asserted}), lang
