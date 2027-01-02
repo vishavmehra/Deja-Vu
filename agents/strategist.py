@@ -6,7 +6,8 @@ which (move, response class) arm each decoy should try next, and writes one
 
 Section 7.3: a move named in a family's learning report has its arms put back at the
 prior, so what the edge table says about them no longer counts against them. With no
-report, no move named in it, or a ``MekoError``, the edge table alone is used. Every
+report, no move named in it, or a ``MekoError``, the edge table alone is used.
+``use_learning_report=False`` does not ask for the report at all (benchmark cells). Every
 allowed arm stays eligible either way, so every propensity is above zero (D-21).
 """
 
@@ -77,6 +78,7 @@ def run(
     families: list[str],
     mode: Literal["thompson", "uniform"] = "thompson",
     round_id: str,
+    use_learning_report: bool = True,
 ) -> dict[str, Any]:
     """Assign the first ``n_assignments`` decoys, taking families in turn.
 
@@ -102,7 +104,8 @@ def run(
     }
     tables = {family: _arm_table(store, family) for family in families}
     # The uniform baseline is not gap-driven, so it asks Meko nothing.
-    named = {f: _gap_moves(store, f) if mode == "thompson" else {} for f in families}
+    ask = use_learning_report and mode == "thompson"
+    named = {f: _gap_moves(store, f) if ask else {} for f in families}
     sampled = {
         family: {arm: ab for arm, ab in table.items() if arm[0] not in named[family]}
         for family, table in tables.items()
@@ -142,9 +145,8 @@ def run(
         rows.append(row)
 
     assignments = [to_dict(row) for row in rows]
-    store.write_trace(
-        f"strategist:{round_id}",
-        AGENT_ID,
-        {"round_id": round_id, "mode": mode, "assignments": assignments},
-    )
+    trace = {"round_id": round_id, "mode": mode, "assignments": assignments}
+    if not use_learning_report:
+        trace["learning_report"] = False
+    store.write_trace(f"strategist:{round_id}", AGENT_ID, trace)
     return {"round_id": round_id, "mode": mode, "assignments": assignments, "written": written}

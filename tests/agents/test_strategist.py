@@ -208,3 +208,22 @@ def test_logged_propensity_stays_true_after_a_learning_gap_reset() -> None:
     for share, mean_logged in found.values():
         assert share == pytest.approx(1 / 6, abs=0.07)
         assert mean_logged == pytest.approx(1 / 6, abs=0.02)
+
+
+@pytest.mark.parametrize("use", [True, False])
+def test_the_learning_report_can_be_switched_off(use: bool) -> None:
+    def worn(report: dict | None) -> _GapStore:
+        store = _GapStore(report)
+        _wear(store, {})  # every arm is worn, so only a report can favour one
+        return store
+
+    store, calls = worn({"todos": [{"query": "mv_threat"}]}), []
+    read = store.learning_gaps
+    store.learning_gaps = lambda datapack=None: calls.append(datapack) or read(datapack)
+    result = _run(store, families=[FAMILIES[0]], use_learning_report=use)
+    assert len(calls) == int(use)
+    assert all(a["move"] == "mv_threat" for a in result["assignments"]) is use
+    assert any("Meko" in a["reason"] for a in result["assignments"]) is use
+    assert ("learning_report" in store.read_trace("strategist:r1").payload) is not use
+    if not use:  # the store's own state alone decides
+        assert result == _run(worn(None), families=[FAMILIES[0]])

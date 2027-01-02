@@ -140,7 +140,7 @@ def test_the_ledger_counts_metered_turns_not_chat_messages(tmp_path: Path) -> No
     store.metered_calls = {"turns": "conversation_add_message", "memory_adds": "memory_add"}
     _cell(tmp_path, store, llm=_model(), max_sessions=18)
     ledger = json.loads((tmp_path / "progress" / resume.LEDGER).read_text(encoding="utf-8"))
-    assert ledger["cells"]["shared_on_s7"] == {"turns": 6, "memory_adds": 12, "complete": True}
+    assert ledger["cells"]["shared_on_s7"] == {"turns": 6, "memory_adds": 12, "complete": False}
     assert sum(len(s.turns) for s in store.list_conversations()) > 6
 
 
@@ -270,3 +270,68 @@ def test_the_ledger_refuses_a_cell_without_headroom(
     spent(cap - need + 1)
     with pytest.raises(SystemExit, match="refused: quota ledger"):
         resume.check_ledger(tmp_path)
+
+
+def _ledger_cells(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "progress" / resume.LEDGER).read_text(encoding="utf-8"))
+
+
+def test_a_benchmark_cell_never_asks_for_the_learning_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _scripts(tmp_path)
+    store, asked, manifest = FakeStore(), Counter(), {}
+    store.learning_gaps = lambda datapack=None: asked.update([datapack]) or []
+    monkeypatch.setattr(run, "write_manifest", lambda *a, **k: manifest.update(k))
+    _cell(tmp_path, store, max_sessions=18)
+    assert not asked
+    assert manifest["learning_report"] is False
+    assert store.read_trace("strategist:s7-shared_on-r0").payload["learning_report"] is False
+    progress = tmp_path / "progress" / "progress_shared_on_s7.json"
+    assert json.loads(progress.read_text(encoding="utf-8"))["learning_report"] is False
+
+    run_rounds(  # the product default stays on
+        store, rounds=1, seed=8, decoys=6,
+        families=["fam_digital_arrest"], tagger=_Tagger(), scripts_dir=folder,
+        clock=lambda: NOW, salt="test-salt", run_tag="demo",
+    )  # fmt: skip
+    assert asked
+
+
+@pytest.mark.parametrize("saved", [True, None], ids=["report-on", "not-recorded"])
+def test_resume_refuses_another_learning_report_setting(tmp_path: Path, saved: bool | None) -> None:
+    _scripts(tmp_path)
+    store = FakeStore()
+    _cell(tmp_path, store, max_sessions=18)
+    progress = tmp_path / "progress" / "progress_shared_on_s7.json"
+    state = json.loads(progress.read_text(encoding="utf-8"))
+    del state["learning_report"]
+    if saved is not None:
+        state["learning_report"] = saved
+    progress.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="changed: learning_report"):
+        _cell(tmp_path, store, resume=True)
+
+
+def test_a_restart_in_a_new_namespace_leaves_the_old_spend_on_record(tmp_path: Path) -> None:
+    _scripts(tmp_path)
+    old = {"turns": 15, "memory_adds": 75, "complete": True}  # written before the key had one
+    (tmp_path / "progress").mkdir()
+    data = {"schema_version": 1, "cells": {"shared_on_s7": old}}
+    (tmp_path / "progress" / resume.LEDGER).write_text(json.dumps(data), encoding="utf-8")
+
+    pilot = _counted(FakeStore())
+    pilot._ns = "a"
+    _cell(tmp_path, pilot, llm=_model(), max_sessions=18)
+    assert _ledger_cells(tmp_path)["cells"]["shared_on_s7@a"]["complete"] is False
+
+    again = _counted(FakeStore())
+    again._ns = "b"
+    _cell(tmp_path, again, llm=_model())
+    ledger = _ledger_cells(tmp_path)
+    assert ledger["cells"] == {
+        "shared_on_s7": old,
+        "shared_on_s7@a": {"turns": 6, "memory_adds": 12, "complete": False},
+        "shared_on_s7@b": {"turns": 36, "memory_adds": 72, "complete": True},
+    }
+    assert ledger["measured_cell"] == {"turns": 36, "memory_adds": 72}

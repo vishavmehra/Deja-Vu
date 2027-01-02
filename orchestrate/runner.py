@@ -77,6 +77,7 @@ def run_rounds(
     sleep: Callable[[float], None] = time.sleep,
     run_tag: str = "",
     max_calls: int = config.MAX_STORE_CALLS,
+    use_learning_report: bool = True,
 ) -> list[dict[str, Any]]:
     """Run rounds 0..rounds-1 and return one summary per round.
 
@@ -146,6 +147,7 @@ def run_rounds(
                     salt=salt,
                     tagger=tagger,
                     sleep=sleep,
+                    use_learning_report=use_learning_report,
                 )
                 line = " ".join(f"{key}={value}" for key, value in summary.items())
                 print(f"{line} scripts without family: {unplaced}", flush=True)
@@ -176,6 +178,7 @@ def _run_round(
     salt: str,
     tagger: cartographer.Tagger | None,
     sleep: Callable[[float], None],
+    use_learning_report: bool,
 ) -> dict[str, Any]:
     skipped: list[str] = []
 
@@ -230,6 +233,7 @@ def _run_round(
             families=families,
             mode=strategy,
             round_id=round_id,
+            use_learning_report=use_learning_report,
         )
 
     planned = step("strategist", assign)

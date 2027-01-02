@@ -24,6 +24,9 @@ from core.types import SCHEMA_VERSION
 from orchestrate import runner
 
 LEDGER = "quota_ledger.json"
+# Off in every benchmark cell: Meko's report covers a whole datapack, excluded chats included,
+# so it would steer assignments and make later cells depend on earlier ones.
+LEARNING_REPORT = False
 _SUMMARY = "assigned full_chats timeouts tagged promoted quarantined traced playbooks explained"
 
 
@@ -112,10 +115,14 @@ class Cell:
         self.store, self.folder, self.condition = store, folder, condition
         self.name = f"{condition}_s{seed}"
         self.path = folder / f"progress_{self.name}.json"
+        # A restart under a new namespace is a new ledger entry; the old one stays as spent.
+        # Entries written before this have no "@namespace" and are never added to again.
+        ns = namespace(store.inner)
+        self.entry = self.name if ns is None else f"{self.name}@{ns}"
         self.full_size = rounds * decoys >= config.BENCH_CELL_CHATS
         shape = {
             "condition": condition, "seed": seed, "decoys": decoys, "quick": quick,
-            "model": model, "namespace": namespace(store.inner),
+            "model": model, "namespace": ns, "learning_report": LEARNING_REPORT,
         }  # fmt: skip
         saved = _read(self.path, None) if resume else None
         if filled and saved is None:
@@ -155,13 +162,13 @@ class Cell:
             self.state["meko_calls"] = dict(Counter(self.state["meko_calls"]) + new)
             ledger = _ledger(self.folder)
             entry = ledger["cells"].setdefault(
-                self.name, {"turns": 0, "memory_adds": 0, "complete": False}
+                self.entry, {"turns": 0, "memory_adds": 0, "complete": False}
             )
             for key, call in self.metered.items():
                 entry[key] += new[call]
-            entry["complete"] |= complete
+            entry["complete"] = complete and self.full_size  # never carried from an earlier run
             # frozen once: a pilot is too small to count, and an extension must not move it
-            if complete and self.full_size and entry["turns"] and "measured_cell" not in ledger:
+            if entry["complete"] and entry["turns"] and "measured_cell" not in ledger:
                 ledger["measured_cell"] = {key: entry[key] for key in self.metered}
             _write(self.folder / LEDGER, ledger)
         self.state.update(

@@ -41,7 +41,7 @@ from bench.manifest import log_test_run, prompt_versions, write_manifest
 from bench.metrics import Row, make_row
 from bench.outsider import evaluate_outsider
 from bench.realeval import evaluate_calib, evaluate_real
-from bench.resume import Cell, namespace
+from bench.resume import LEARNING_REPORT, Cell, namespace
 from bench.steps import (
     budget,
     emit,
@@ -128,7 +128,7 @@ def _run(
     model = None if llm is None else f"{llm.provider}:{getattr(llm, 'model', '')}"
     write_manifest(
         out_dir, run_id, gold_dir, seed=seed, conditions=conditions, decoys=decoys, rounds=rounds,
-        quick=quick, model=model,
+        quick=quick, model=model, learning_report=LEARNING_REPORT,
         dry_run=dry, tagger_meta=getattr(tagger, "meta", None),
     )  # fmt: skip
     meter = None if llm is None else lambda: llm.input_tokens + llm.output_tokens
@@ -168,7 +168,8 @@ def _run(
             summaries = run_rounds(
                 store, rounds=rounds, seed=seed, decoys=decoys, families=families,
                 sharing_enabled=sharing, strategy=strategy, llm=llm, scripts_dir=scripts_dir,
-                tagger=tagger, run_tag=condition, **runner_options,
+                tagger=tagger, run_tag=condition, use_learning_report=LEARNING_REPORT,
+                **runner_options,
             )  # fmt: skip
         stop_if_partial(condition, summaries)
         store.close_round()
