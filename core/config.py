@@ -151,6 +151,10 @@ BENCH_TAG_RUNS = 200  # tagger latency samples (performance.md 6)
 BENCH_CHECK_RUNS = 20  # timed checks; performance.md 6.2 asks for at least 20
 BENCH_ECE_BINS = 10  # probability bins of the expected calibration error
 BENCH_SMALL_N = 100  # below this a share is written as a count (evaluation.md 7.4)
+# H1 of the reduced benchmark (Addendum 2, kept by Addendum 3): with fewer corroborated
+# transitions than this there is nothing to compare, and the cell counts as not held.
+BENCH_H1_MIN_CORROBORATED = 5
+BENCH_EARLY_ROUND = 6  # a cell is also read at this round (Addendum 2, kept by Addendum 3)
 
 # --- Stress scenario (bench/stress.py) ---
 BENCH_STRESS_TURNS = 30  # turns per fragment, one per line

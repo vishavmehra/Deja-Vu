@@ -196,8 +196,8 @@ _ISOLATED_ROW = (
     "Isolated view: each decoy's own chats only. Same chats as the shared row, not a separate run."
 )
 _ISOLATED_NOTE = (
-    "The on/off ablation in which decoys are also assigned without shared counts was not run. "
-    "In this run every assignment was made from all decoys' counts."
+    "A separate run in which decoys are assigned without seeing each other's counts was not "
+    "made. In these runs every assignment was made from all decoys' counts."
 )
 _PREDICTORS = (
     ("No memory", "paired_none"),
@@ -205,10 +205,9 @@ _PREDICTORS = (
     (_ISOLATED_ROW + " Includes families the decoy never met.", "paired_isolated_all"),
     ("Shared memory, corroborated", "paired_shared"),
     ("All chats, no corroboration filter", "paired_unfiltered"),
-    ("Difference: shared minus isolated view, own families", "paired_difference"),
     (
         "Difference: shared minus isolated view, includes families the decoy never met",
-        "paired_difference_all",
+        "paired_p2b-minus-isolated",
     ),
 )
 _COVERAGE_NOTES = (
@@ -218,10 +217,16 @@ _COVERAGE_NOTES = (
     "Coverage cannot reach 100%: the truth graph pairs every label of one stage with every label "
     "of the next, while a chat contributes only its top move per turn.",
 )
+# Addendum 2 of the review: rule names, caveats and forecasts, copied.
+_M_CAVEAT = "the pool contains each decoy's observations, so this ratio cannot be below 1"
+_H1_CAVEAT = (
+    "H1 guards against one decoy's chance mis-tag. It does not guard against a mis-tag the "
+    "tagger makes every time; two decoys would agree on it."
+)
 
 
 def paired_tables(rows: Sequence[Row]) -> str:
-    """Every seed is shown; nothing is averaged over seeds and nothing is computed here."""
+    """Every cell is shown; nothing is averaged over seeds and nothing is computed here."""
     if any(r.source != "simulated" for r in rows):
         raise ValueError("rows of source simulated only")
     named: dict[tuple, Row] = {}
@@ -229,103 +234,165 @@ def paired_tables(rows: Sequence[Row]) -> str:
         key, *parts = r.condition.split(";")
         family = next((p[7:] for p in parts if p.startswith("family=")), "")
         named[r.seed, key, family, r.metric] = r
-    seeds = sorted({r.seed for r in rows} - {MEAN_SEED})  # pooled rows are apart
-
-    coverage, verdicts = [], []
-    for seed, key, family, metric in sorted(named):
-        if key != "cov_shared":
-            continue
-        tag = metric.partition("@")[2]
-        get = lambda k, m="coverage", s=seed, f=family, t=tag: named.get((s, k, f, f"{m}@{t}"))  # noqa: E731
-        best = get("cov_decoy_best")
-        who = "" if best is None else best.condition.split(";decoy=")[1].split(";")[0]
-        mean = get("cov_decoy_mean")
-        coverage.append([
-            str(seed), family, tag,
-            NONE if mean is None else f"{mean.value:.3f}",
-            _of(get("cov_decoy_min")), _of(get("cov_decoy_max")),
-            f"{_of(best)} ({who})" if who else NONE,
-            _of(get("cov_shared")), _of(get("cov_pooled")),
-        ])  # fmt: skip
-        if p1 := get("cov_p1", "p1_pass"):
-            verdicts.append([
-                str(seed), family,
-                _whole(get("cov_shared_not_best", "transitions")),
-                _whole(get("cov_best_uncorroborated", "transitions")),
-                "pass" if p1.value else "FAIL",
-            ])  # fmt: skip
-    header = ("Seed", "Family", "Round", "One decoy, mean", "min", "max", "Best decoy",
-              "Shared, corroborated", "All chats pooled")  # fmt: skip
-    lines = _markdown(f"Script coverage ({SIMULATED_NOTE})", header, coverage)
-    lines += [f"One decoy: {_ISOLATED_ROW}", *_COVERAGE_NOTES, ""]
-    header = ("Seed", "Family", "Shared holds, best decoy lacks",
-              "Best decoy holds, never corroborated", "P1")  # fmt: skip
-    lines += _markdown(f"P1, final round, per family ({SIMULATED_NOTE})", header, verdicts)
-    for seed in seeds:
-        whole = named.get((seed, "cov_p1_seed", "", "p1_pass@final"))
-        left = named.get((seed, "cov_left_family", "", "decoys_left_family"))
-        if whole and left:
-            lines.append(
-                f"Seed {seed}: P1 {'pass' if whole.value else 'FAIL'}; decoys that left their "
-                f"family in any round: {_share(left)}."
-            )
-    body = []
-    for name, key in _PREDICTORS:
-        for seed in seeds:
-            top1 = named.get((seed, key, "", "next_top1"))
-            top3 = named.get((seed, key, "", "next_top3"))
-            body.append([name, str(seed), _n(top1), _cell(top1), _cell(top3)])
-    header = ("Row", "Seed", "n transitions", "Top-1 [95% CI]", "Top-3 [95% CI]")
-    lines += ["", *_markdown(f"Next move ({SIMULATED_NOTE})", header, body)]
+    seeds = sorted({r.seed for r in rows} - {MEAN_SEED})
     chats = sorted({int(r.value) for r in rows if r.metric == "chats"})
-    lines += _p2_lines(named, seeds)
+    lines = _coverage_lines(named) + _m_lines(named) + _h1_lines(named)
+    lines += _h2_h3_lines(named) + _c0_lines(named, seeds) + _predictor_lines(named)
     lines += [
         _ISOLATED_NOTE,
-        "Intervals are over evaluation conversations with the memory held fixed.",
+        "Intervals are over evaluation conversations with each trained memory held fixed, so "
+        "they do not cover run-to-run variation.",
+        "No significance is claimed.",
         "Guided against uniform assignment was not run at this size.",
         f"{SIMULATED_NOTE} · seeds {', '.join(map(str, seeds))} · n = "
         f"{', '.join(map(str, chats))} chats per seed",
     ]
     if len(seeds) == 1:
         lines.append("Demonstration on one seed, not evidence.")
+    elif 7 in seeds:
+        lines.append("Seed 7: demonstration on one seed, not evidence. It is not counted.")
     return "\n".join(lines)
 
 
-def _p2_lines(named: dict, seeds: Sequence[int]) -> list[str]:
-    """P2 and P2b pooled over seeds; nothing when only one seed was read."""
-    get = lambda key, metric: named.get((MEAN_SEED, key, "", metric))  # noqa: E731
-    pooled, positive = get("p2_pooled", "next_top3"), get("p2_positive", "positive_seeds")
-    p, passed = get("p2_sign_p", "sign_test_p"), get("p2_pass", "p2_pass")
-    if not (pooled and positive and p and passed):
-        return []
-    body = []
-    for seed in seeds:
-        row = named.get((seed, "paired_difference", "", "next_top3"))
-        value = 0.0 if row is None or abs(row.value) < 1e-9 else row.value
-        sign = "positive" if value > 0 else "negative" if value < 0 else "zero"
-        body.append([str(seed), _cell(row), NONE if row is None else sign])
-    header = ("Seed", "Top-3, shared minus isolated view [95% CI]", "Sign")
-    title = f"P2, top-3 difference, own families ({SIMULATED_NOTE})"
-    lines = ["", *_markdown(title, header, body)]
-    k, n = round(positive.value), positive.n
-    ties = "" if p.n == n else f" ({n - p.n} seed(s) with no difference left out of the test)"
-    lines += [
-        f"Positive in {k} of {n} seeds; exact two-sided sign test p = {p.value:.3f}{ties}.",
-        f"Pooled over seeds: {_cell(pooled)}, n = {pooled.n} transitions.",
-        f"P2: {'PASS' if passed.value else 'No measurable difference at this size'}",
+def _keys(named: dict, key: str) -> list[tuple]:
+    """(seed, family, round tag, row) of every row of `key`, in a stable order."""
+    return [
+        (seed, family, metric.partition("@")[2], named[seed, k, family, metric])
+        for seed, k, family, metric in sorted(named)
+        if k == key
     ]
-    if (n, k) == (6, 5):
-        lines.append("5 of 6 supports no claim")
-    if other := get("p2b_pooled", "next_top3"):
-        lines.append(
-            f"P2b, pooled, includes families the decoy never met (no pass bar): {_cell(other)}, "
-            f"n = {other.n} transitions."
+
+
+def _at(named: dict, seed: int, key: str, metric: str, family: str = "") -> Row | None:
+    return named.get((seed, key, family, metric))
+
+
+def _coverage_lines(named: dict) -> list[str]:
+    body = []
+    for seed, family, tag, shared in _keys(named, "cov_shared"):
+        get = lambda k, s=seed, f=family, t=tag: _at(named, s, k, f"coverage@{t}", f)  # noqa: E731
+        best, mean = get("cov_decoy_best"), get("cov_decoy_mean")
+        who = "" if best is None else best.condition.split(";decoy=")[1].split(";")[0]
+        body.append([
+            str(seed), family, tag,
+            NONE if mean is None else f"{mean.value:.3f}",
+            _of(get("cov_decoy_min")), _of(get("cov_decoy_max")),
+            f"{_of(best)} ({who})" if who else NONE,
+            _of(shared), _of(get("cov_pooled")),
+        ])  # fmt: skip
+    header = ("Seed", "Family", "Round", "One decoy, mean", "min", "max", "Best decoy",
+              "Shared, corroborated", "All chats pooled")  # fmt: skip
+    lines = _markdown(f"Script coverage ({SIMULATED_NOTE})", header, body)
+    return [*lines, f"One decoy: {_ISOLATED_ROW}", *_COVERAGE_NOTES, ""]
+
+
+def _m_lines(named: dict) -> list[str]:
+    body = []
+    for seed, family, tag, pooled in _keys(named, "m_pooled"):
+        best = _at(named, seed, "m_best", f"transitions@{tag}", family)
+        ratio = _at(named, seed, "m_ratio", f"ratio@{tag}", family)
+        body.append([
+            str(seed), family, tag, _whole(pooled), _whole(best),
+            NONE if ratio is None else f"{ratio.value:.2f}", _M_CAVEAT,
+        ])  # fmt: skip
+    header = ("Seed", "Family", "Round", "Pooled", "Best single decoy", "Ratio", "Caveat")
+    title = f"M, magnitude: distinct truth transitions ({SIMULATED_NOTE})"
+    return _markdown(title, header, body)
+
+
+def _h1_lines(named: dict) -> list[str]:
+    body = []
+    for seed, family, tag, corroborated in _keys(named, "h1_corroborated"):
+        back, one, several = (
+            _at(named, seed, f"h1_{group}", f"in_truth@{tag}", family)
+            for group in ("held_back", "one_decoy", "several_decoys")
         )
-    interval = (
-        "Pooled intervals are over evaluation conversations with each trained memory held "
-        "fixed, so they do not cover run-to-run variation."
-    )
-    return [*lines, interval, ""]
+        difference = verdict = None
+        if not family:
+            difference = _at(named, seed, "h1_difference", f"difference@{tag}")
+            held = _at(named, seed, "h1_held", f"held@{tag}")
+            verdict = "held" if held.value else "not held"
+            if _at(named, seed, "h1_too_few", f"too_few@{tag}"):
+                verdict = "too few corroborated transitions to compare"
+        body.append([
+            str(seed), family or "whole cell", tag,
+            _of(corroborated), _of(back), _of(one), _of(several),
+            "-" if difference is None else f"{difference.value:+.3f}", verdict or "-",
+        ])  # fmt: skip
+    header = ("Seed", "Family", "Round", "Corroborated in truth graph",
+              "Held back by the filter, in truth graph", "of which one decoy only",
+              "of which two or more decoys, not promoted", "Difference", "H1")  # fmt: skip
+    title = f"H1, trust filter ({SIMULATED_NOTE})"
+    lines = [*_markdown(title, header, body), _H1_CAVEAT]
+    return [*lines, *_cells(named, "h1", "H1"), ""]
+
+
+def _cells(named: dict, rule: str, name: str) -> list[str]:
+    row = _at(named, MEAN_SEED, f"{rule}_cells", "cells_held")
+    if row is None:
+        return []
+    return [
+        f"{name}: Held in {round(row.value)} of {row.n} cells (final round; seed 7 not counted)."
+    ]
+
+
+def _h2_h3_lines(named: dict) -> list[str]:
+    body = []
+    for name, key in (
+        ("H2: pooled model minus isolated decoy, own families", "paired_h2-minus-isolated"),
+        ("H3: corroborated model minus isolated decoy. Forecast recorded now: negative.",
+         "paired_h3-minus-isolated"),
+        ("H3: corroborated model minus pooled. Forecast recorded now: negative.",
+         "paired_h3-minus-pooled"),
+    ):  # fmt: skip
+        for seed, _, tag, top3 in _keys(named, key):
+            if not top3.metric.startswith("next_top3"):
+                continue
+            verdict = "no bar"
+            if key == "paired_h2-minus-isolated":
+                held = _at(named, seed, "h2_held", f"held@{tag}")
+                verdict = "held" if held.value else "No measurable difference at this size"
+            body.append([name, str(seed), tag, str(top3.n), _cell(top3), verdict])
+    header = ("Rule", "Seed", "Round", "n transitions", "Top-3 difference [95% CI]", "Result")
+    lines = _markdown(f"H2 and H3, prediction ({SIMULATED_NOTE})", header, body)
+    return [*lines, *_cells(named, "h2", "H2"), ""]
+
+
+def _c0_lines(named: dict, seeds: Sequence[int]) -> list[str]:
+    body = []
+    for seed, family, tag, shared in _keys(named, "cov_shared"):
+        if _at(named, seed, "h1_held", f"held@{tag}") is None:
+            continue  # only at the rounds a cell is read
+        get = lambda k, m, s=seed, f=family, t=tag: _at(named, s, k, f"{m}@{t}", f)  # noqa: E731
+        body.append([
+            str(seed), family, tag, _of(shared), _of(get("cov_decoy_best", "coverage")),
+            _whole(get("cov_shared_not_best", "transitions")),
+            _whole(get("cov_best_uncorroborated", "transitions")),
+        ])  # fmt: skip
+    header = ("Seed", "Family", "Round", "Corroborated", "Best single decoy",
+              "Corroborated holds, best decoy lacks",
+              "Best decoy holds, never corroborated")  # fmt: skip
+    title = f"C0, old P1: corroborated coverage against the best single decoy ({SIMULATED_NOTE})"
+    lines = _markdown(title, header, body)
+    lines.append("Forecast recorded now: below the best decoy in every cell. No pass bar.")
+    for seed in seeds:
+        if left := _at(named, seed, "cov_left_family", "decoys_left_family"):
+            lines.append(
+                f"Seed {seed}: decoys that left their family in any round: {_share(left)}."
+            )
+    return [*lines, ""]
+
+
+def _predictor_lines(named: dict) -> list[str]:
+    body = []
+    for name, key in _PREDICTORS:
+        for seed, _, tag, top1 in _keys(named, key):
+            if not top1.metric.startswith("next_top1"):
+                continue
+            top3 = _at(named, seed, key, f"next_top3@{tag}")
+            body.append([name, str(seed), tag, _n(top1), _cell(top1), _cell(top3)])
+    header = ("Row", "Seed", "Round", "n transitions", "Top-1 [95% CI]", "Top-3 [95% CI]")
+    return [*_markdown(f"Next move ({SIMULATED_NOTE})", header, body)]
 
 
 def _of(row: Row | None) -> str:
