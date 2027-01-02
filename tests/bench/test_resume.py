@@ -335,3 +335,23 @@ def test_a_restart_in_a_new_namespace_leaves_the_old_spend_on_record(tmp_path: P
         "shared_on_s7@b": {"turns": 36, "memory_adds": 72, "complete": True},
     }
     assert ledger["measured_cell"] == {"turns": 36, "memory_adds": 72}
+
+
+def test_the_save_at_exit_is_counted_in_the_ledger(tmp_path: Path) -> None:
+    class Exiting(FakeStore):
+        metered_calls = {"turns": "turn", "memory_adds": "add"}
+        spent: Counter = Counter()
+
+        def call_counts(self) -> dict[str, int]:
+            return dict(self.spent)
+
+    inner = Exiting()
+    cell = resume.Cell(
+        resume.CountingStore(inner), tmp_path, "shared_on", 7, resume=False, filled=False,
+        rounds=6, decoys=6, quick=False, model=None,
+    )  # fmt: skip
+    cell.save(complete=True)
+    inner.spent.update(turn=2, add=3)  # what the adapter sends while the process exits
+    inner.after_exit_save()
+    ledger = json.loads((tmp_path / resume.LEDGER).read_text(encoding="utf-8"))
+    assert ledger["cells"]["shared_on_s7"] == {"turns": 2, "memory_adds": 3, "complete": True}

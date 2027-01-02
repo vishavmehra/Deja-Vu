@@ -102,6 +102,11 @@ MEKO_SEARCH_LIMIT = 20  # results per search; above 10, as table records crowd t
 MEKO_HTTP_TIMEOUT_S = 60.0  # one Meko request when no deadline is set
 MEKO_CONNECT_TIMEOUT_S = 10.0  # opening the connection to Meko
 MEKO_RETRY_BACKOFF_S = 0.5  # first wait before a retry; doubles each time
+# Least time between two Meko requests made without a deadline: under the REST per-key limit of
+# 60 a minute (scratch/meko-reference.md; the MCP limit is not documented).
+MEKO_MIN_CALL_INTERVAL_S = 1.1
+# Waits before a read refused with PAT_RATE_LIMITED is asked again, one retry per entry.
+MEKO_RATE_LIMIT_WAITS_S = (20.0, 40.0, 60.0)
 # Waits between tries of a turn added to a conversation Meko does not know yet (not_found).
 MEKO_NEW_CONVERSATION_WAITS_S = (1.0, 2.0, 4.0, 8.0)
 MEKO_MAX_FILE_BYTES = 5 * 1024 * 1024  # documented per-file limit; the fake enforces it too

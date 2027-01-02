@@ -152,10 +152,14 @@ class Cell:
             self.state["tokens"], self.state["meko_calls"].get(self.metered.get("turns"), 0),
         )  # fmt: skip
         self._seen = Counter(store.inner.call_counts())
+        self._complete = False
         self.save()
         store.watch = self.save
+        # rows a crashed run leaves unsaved go out at exit, and are metered too
+        store.inner.after_exit_save = lambda: self.save(self._complete)
 
     def save(self, complete: bool = False) -> None:
+        self._complete |= complete
         now = Counter(self.store.inner.call_counts())
         new, self._seen = now - self._seen, now
         if new or complete:

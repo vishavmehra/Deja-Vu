@@ -24,6 +24,7 @@ import json
 import logging
 import mimetypes
 import time
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -77,6 +78,8 @@ class LiveStore(Namespaced, LiveMemory, Store):
         self._sessions: dict[str, tuple[int, Session]] = {}
         self._sessions_loaded = False
         self._artifacts: dict[str, bytes] = {}
+        # told after the save at exit, so that its calls can still be counted
+        self.after_exit_save: Callable[[], None] | None = None
         atexit.register(self._close_at_exit)
 
     def close(self) -> None:
@@ -90,6 +93,9 @@ class LiveStore(Namespaced, LiveMemory, Store):
             self.close()
         except Exception as error:  # nothing can catch it at exit; say what was lost
             log.error("%d unsaved rows lost: %s", self._buffered(), type(error).__name__)
+        finally:
+            if self.after_exit_save:
+                self.after_exit_save()
 
     def warm(self) -> None:
         """Load table, observation and trace state now (long timeout, with retries)."""

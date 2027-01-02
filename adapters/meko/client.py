@@ -24,6 +24,22 @@ REST_URL = "https://api.mekodata.ai/api/v1"
 USER_AGENT = "deja-vu/0.1"
 # Codes of a turn refused because the new conversation is not there yet.
 NOT_YET_THERE = frozenset({"not_found", "agent_id_mismatch"})
+# Tools that only read and are not metered: the only ones asked again after a rate limit.
+READ_ONLY = frozenset(
+    {
+        "artifact_get",
+        "conversation_get",
+        "conversation_list",
+        "datapack_describe",
+        "datapack_list",
+        "knowledgebase_document_status",
+        "memory_get_all",
+        "memory_get_by_id",
+        "selflearning_query_log",
+        "selflearning_shortfalls",
+        "selflearning_status",
+    }
+)
 
 
 class MekoClient(ClientExtras):
@@ -43,6 +59,9 @@ class MekoClient(ClientExtras):
         return self._request("tools/list", {}, count=["tools/list"])["tools"]
 
     def call(self, tool: str, args: dict[str, Any]) -> Any:
+        return self._patient(tool in READ_ONLY, lambda: self._call(tool, args))
+
+    def _call(self, tool: str, args: dict[str, Any]) -> Any:
         """One tool call. `None` arguments are left out (Meko refuses unknown arguments)."""
         args = {k: v for k, v in args.items() if v is not None}
         params = {"name": tool, "arguments": args}
@@ -65,6 +84,9 @@ class MekoClient(ClientExtras):
         return data
 
     def rest(self, method: str, path: str, **kwargs: Any) -> Any:
+        return self._patient(method == "GET", lambda: self._rest(method, path, **kwargs))
+
+    def _rest(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self._send(method, REST_URL + path, count=[f"REST {method}"], **kwargs)
         try:
             body = response.json()

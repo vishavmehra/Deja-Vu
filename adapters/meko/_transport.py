@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from adapters.meko._pace import Pacer
 from core import config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -45,6 +46,7 @@ class Transport:
         self,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        pacer: Pacer | None = None,
     ) -> None:
         self._http = httpx.Client(
             transport=transport,
@@ -53,6 +55,8 @@ class Transport:
             ),
         )
         self._sleep = sleep
+        # a stand-in transport has no rate limit, so it is paced only if a pacer is given
+        self._pacer = pacer or (Pacer() if transport is None else None)
         self._session_id: str | None = None
         self._ready = False
         self._handshake = threading.Lock()  # searches share one client across threads
@@ -129,6 +133,8 @@ class Transport:
         attempts = config.MEKO_ATTEMPTS if deadline is None else 1
         for attempt in range(attempts):
             last = attempt == attempts - 1
+            if self._pacer:  # a call under a deadline never waits for its slot
+                self._pacer.wait(hold=deadline is None)
             if deadline is not None:
                 kwargs["timeout"] = deadline - time.monotonic()
                 if kwargs["timeout"] <= 0:
@@ -159,6 +165,21 @@ class Transport:
         for name in ("content-encoding", "content-length", "transfer-encoding"):
             headers.pop(name, None)  # `body` is already decoded
         return httpx.Response(response.status_code, headers=headers, content=bytes(body))
+
+    def _patient(self, read_only: bool, ask: Callable[[], Any]) -> Any:
+        """`ask()`, asked again after a wait if a read is refused for the rate limit. Never
+        for a write or metered call, and never under a deadline."""
+        retry = read_only and getattr(self._local, "deadline", None) is None
+        for wait in config.MEKO_RATE_LIMIT_WAITS_S if retry else ():
+            try:
+                return ask()
+            except MekoError as error:
+                # VERIFY IN MEKO: a request refused with PAT_RATE_LIMITED has no effect and
+                # costs no quota
+                if error.code != "PAT_RATE_LIMITED":
+                    raise
+                self._sleep(wait)
+        return ask()
 
     def _rpc(
         self,
