@@ -31,6 +31,7 @@ from typing import Any, get_args
 
 from adapters.meko._fake_tables import check_turn_moves, checked, validated
 from adapters.meko._live_memory import LiveMemory
+from adapters.meko._live_ns import Namespaced
 from adapters.meko._live_tables import dumps, locked
 from adapters.meko.client import MekoClient, MekoError
 from adapters.meko.records import LearningGap, Marker, TraceRecord
@@ -65,7 +66,12 @@ def _has_banned_key(value: Any) -> bool:
     return isinstance(value, list | tuple) and any(_has_banned_key(v) for v in value)
 
 
-class LiveStore(LiveMemory, Store):
+class LiveStore(Namespaced, LiveMemory, Store):
+    # The calls the benchmark ledger counts as metered: its column -> the `call_counts` name.
+    # VERIFY IN MEKO: which calls are metered is taken from the portal figures and
+    # scratch/meko-reference.md, not from a documented per-call meter
+    metered_calls = {"turns": "conversation_add_message", "memory_adds": "memory_add"}
+
     def __init__(self, client: MekoClient | None = None) -> None:
         super().__init__(client)  # no network until the first operation
         self._sessions: dict[str, tuple[int, Session]] = {}
@@ -143,16 +149,16 @@ class LiveStore(LiveMemory, Store):
         if session.session_id in self._sessions:
             return
         pack = self._pack(session.family_hint or "ops")
-        key = f"dv-sess-{session.session_id}"
+        key = self._session_key(session.session_id)
         seq = self._next_seq()
         conversation = self.client.open_conversation(
-            pack, key, SESSION_TITLE + session.session_id, agent_id
+            pack, key, self._title_prefix(SESSION_TITLE) + session.session_id, agent_id
         )
         # One turn for the whole session (turns are quota limited). The transcript sits in the
         # reply side, because Meko extracts memories from the input side.
         # VERIFY IN MEKO: size limit of one turn; nothing is extracted from the output side
         record = {"dv_session": SCHEMA_VERSION, "seq": seq, "session": to_dict(session)}
-        body = SESSION_MARK + dumps(record)
+        body = SESSION_MARK + dumps(self._stamp(record))
         self.client.add_turn(
             pack, conversation, agent_id, f"decoy session {session.session_id}", body, key
         )
@@ -161,11 +167,12 @@ class LiveStore(LiveMemory, Store):
     def _load_sessions(self) -> None:
         if self._sessions_loaded:
             return
+        prefix = self._title_prefix(SESSION_TITLE)
         for pack in self._all_packs():
             for row in self.client.conversations(pack):
-                if not str(row.get("title", "")).startswith(SESSION_TITLE):
+                if not str(row.get("title", "")).startswith(prefix):
                     continue
-                sid = row["title"].removeprefix(SESSION_TITLE)
+                sid = row["title"].removeprefix(prefix)
                 if sid in self._sessions or ("session", sid) in self._skipped:
                     continue  # already read: a session is written once
                 conversation = row.get("id") or row["conversation_id"]
@@ -175,6 +182,8 @@ class LiveStore(LiveMemory, Store):
                 body = turns[0]["output"]
                 if isinstance(body, str):  # else: saved without the mark, parsed by Meko
                     body = json.loads(body.removeprefix(SESSION_MARK))
+                if not self._visible(body):
+                    continue
                 check_schema_version(body["dv_session"])
                 check_schema_version(body["session"]["schema_version"])
                 try:

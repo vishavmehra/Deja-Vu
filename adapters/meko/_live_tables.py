@@ -63,7 +63,7 @@ def locked(method: Callable) -> Callable:
     return run
 
 
-class LiveTables(FakeTables):
+class LiveTables(FakeTables):  # _stamp, _visible: _live_ns.Namespaced
     def __init__(self, client: MekoClient | None = None) -> None:
         super().__init__()
         self.client = client or MekoClient()
@@ -168,7 +168,7 @@ class LiveTables(FakeTables):
     @locked
     def _fold(self, rows: list[dict]) -> None:
         """Apply fetched rows. Rows already applied are skipped, so any order of calls works."""
-        for row in sorted(rows, key=lambda r: r["seq"]):
+        for row in sorted(filter(self._visible, rows), key=lambda r: r["seq"]):
             self._seq = max(self._seq, row["seq"])
             # a newer schema still refuses the whole load (technical-doc 3.4)
             for arg in row["a"]:
@@ -202,7 +202,7 @@ class LiveTables(FakeTables):
     ) -> None:
         self._load()
         row = {"seq": self._next_seq(), "op": op, "k": key, "a": list(args), "by": agent_id}
-        row = json.loads(dumps(row))  # exactly what a reload will see
+        row = json.loads(dumps(self._stamp(row)))  # exactly what a reload will see
         if self._apply(row):
             # one batch of traces per flush: a decision turn per agent would cost turn quota
             group = "" if table == "trace" else agent_id
