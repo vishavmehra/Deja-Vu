@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -92,3 +93,13 @@ def test_manifest_reads_the_powershell_form(tmp_path: Path) -> None:
     line = f"{digest.upper()}  D:\\old\\split\\sub\\a.json\r\n"
     saved.write_text(line, encoding="utf-16")
     assert hash_manifest.main([str(folder), "--compare", str(saved)]) == 0
+
+
+def test_both_key_guards_flag_an_anthropic_key() -> None:
+    # Built at run time, so this tracked file does not trip the guard itself.
+    fake = "sk-ant-" + "api03-" + "x_-" * 20
+    hook = (review_checks.ROOT / "tools/hooks/pre-commit").read_text(encoding="utf-8")
+    hook_pattern = re.search(r"grep -E '\^\\\+\.\*\((.*)\)' >", hook).group(1)
+    for pattern in (review_checks.KEY_PATTERN, hook_pattern):
+        assert re.search(pattern, f"KEY = {fake}")
+        assert not re.search(pattern, "a task-risk-assessment-for-the-sk-ant-prefix line")

@@ -9,7 +9,7 @@ bad=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=d \
 if [ -n "$bad" ]; then
   echo "Blocked by docs/constraints.md:"; echo "$bad"; exit 1
 fi
-if git diff --cached | grep -E '^\+.*(mko_tkn_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})' >/dev/null; then
+if git diff --cached | grep -E '^\+.*(mko_tkn_[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})' >/dev/null; then
   echo "Blocked: looks like a secret."; exit 1
 fi
 exit 0

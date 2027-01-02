@@ -32,7 +32,9 @@ PROTECTED = (
     ".gitignore", "LICENSE",
 )  # fmt: skip
 PRIVATE = ("docs", "data", "scratch", "sim/scripts", ".env", "CLAUDE.md")
-KEY_PATTERN = r"mko_tkn_[A-Za-z0-9]|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}"
+KEY_PATTERN = (
+    r"mko_tkn_[A-Za-z0-9]|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}"
+)
 # `sim/scripts`, `sim\\scripts`, `sim.scripts`, `"sim", "scripts"`, `"sim" / "scripts"`.
 SCRIPTS_PATH = (
     r"""sim[./\\]+scripts|["']sim["'][[:space:]]*[,/+][[:space:]]*["']scripts"""
