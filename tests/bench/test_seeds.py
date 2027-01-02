@@ -1,14 +1,16 @@
 """Several seeds, saved transcripts and sources that never mix."""
 
 import json
+import random
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from adapters.meko.fake import FakeStore
-from bench import report, run, seeds, transcripts
+from bench import compare, report, run, seeds, transcripts
 from bench.experiments import make_row
+from core import coverage
 from tests.bench.helpers import NOW, _bench, _model, _scripts, _Tagger
 
 
@@ -99,3 +101,20 @@ def test_missing_mass_is_also_stored_per_family(tmp_path: Path) -> None:
         assert own.value == named[condition, "missing_mass@r04"].value
     out = tmp_path / "out"
     assert ";family=" not in (out / "missing_mass_simulated.svg").read_text(encoding="utf-8")
+
+
+def test_a_chat_drawn_twice_counts_as_two_chats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """missing_mass counts a transition once per chat, so a resample's copies need own ids."""
+    real, draws = coverage.missing_mass, []
+
+    def spy(observations: list, rng: random.Random, n_boot: int = 1) -> tuple:
+        draws.append(list(observations))
+        return real(observations, rng, n_boot=n_boot)
+
+    monkeypatch.setattr(coverage, "missing_mass", spy)
+    groups = [[[["f", "a", "b"], "one", 1.0], [["f", "c", "d"], "two", 1.0]]]
+    first = compare.missing_mass_difference(groups, groups, "t", 7, "d")
+    assert all(len({s.session_id for s in drawn}) == 2 for drawn in draws)  # two chats drawn
+    twice = [drawn for drawn in draws if len({s.transition for s in drawn}) == 1]
+    assert twice and all(real(drawn, random.Random(0), n_boot=1)[0] == 0 for drawn in twice)
+    assert compare.missing_mass_difference(groups, groups, "t", 7, "d") == first

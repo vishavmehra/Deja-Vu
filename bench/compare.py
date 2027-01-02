@@ -78,7 +78,14 @@ def missing_mass_difference(
         values = []
         for drawn in groups:
             if resample and drawn:
-                drawn = rng.choices(drawn, k=len(drawn))
+                # missing_mass counts once per session id, so each drawn copy needs its own
+                drawn = [
+                    [
+                        coverage.Sighting(x.transition, f"{x.session_id}#{i}", x.propensity)
+                        for x in part
+                    ]
+                    for i, part in enumerate(rng.choices(drawn, k=len(drawn)))
+                ]
             flat = [x for part in drawn for x in part]
             values.append(coverage.missing_mass(flat, rng, n_boot=1)[0])
         return sum(values) / len(values)

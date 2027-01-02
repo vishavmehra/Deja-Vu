@@ -126,6 +126,9 @@ def missing_mass(
 ) -> tuple[float, tuple[float, float]]:
     """Good-Turing missing mass with self-normalised inverse-propensity weights.
 
+    A transition counts once per session (incidence): repeats inside one chat are
+    not independent sightings, so a singleton is a transition seen in one session.
+
     Returns (estimate, (ci_low, ci_high)). With no observations nothing has been
     seen, so the result is 1.0 with a zero-width interval.
 
@@ -138,6 +141,7 @@ def missing_mass(
         raise ValueError("propensity must be in (0, 1]")
     if not obs:
         return 1.0, (1.0, 1.0)
+    obs = list({(o.transition, o.session_id): o for o in obs}.values())
 
     keys: dict[Hashable, int] = {}
     sessions: dict[str, int] = {}

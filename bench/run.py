@@ -2,8 +2,9 @@
 
 `--aggregate` averages the rows saved by earlier single-seed runs and stores the means.
 `--recompute` rebuilds every row from saved material, with no model, and stores nothing.
+`--resume` continues a cell that stopped midway, from its progress file (bench/resume.py).
 Each condition and seed needs its own empty store (docs/evaluation.md section 9). On live Meko that
-means one simulated condition per invocation, with the datapack changed between them.
+means one simulated condition per invocation, each under its own run namespace (DV_RUN_NS).
 """
 
 from __future__ import annotations
@@ -40,10 +41,12 @@ from bench.manifest import log_test_run, prompt_versions, write_manifest
 from bench.metrics import Row, make_row
 from bench.outsider import evaluate_outsider
 from bench.realeval import evaluate_calib, evaluate_real
+from bench.resume import Cell, namespace
 from bench.steps import (
     budget,
     emit,
     ensure_genuine_model,
+    labelled,
     record,
     stop_if_partial,
     tables_filled,
@@ -68,7 +71,7 @@ def run_benchmark(
     run_id: str | None = None, n_seeds: int = 1,
     negatives_path: str | Path = seed_negatives._DEFAULT_PATH,
     outsider_root: str | Path | None = None, why: str = "benchmark run",
-    **runner_options: Any,
+    resume: bool = False, progress_dir: Path | None = None, **runner_options: Any,
 ) -> list[Row]:  # fmt: skip
     """Run the conditions, write rows to each condition's store, and return them.
 
@@ -77,13 +80,14 @@ def run_benchmark(
     dry = is_dry_run(llm)
     if dry:
         store_factory = _test_stores_only(store_factory, llm)
-    with tempfile.TemporaryDirectory() as scratch:
+    store_factory = _namespaced(store_factory)
+    with labelled(dry), tempfile.TemporaryDirectory() as scratch:
         return _run(
             store_factory, seed=seed, quick=quick, conditions=conditions,
             max_sessions=max_sessions, llm=llm, tagger=tagger, scripts_dir=scripts_dir,
             gold_dir=gold_dir, out_dir=Path(scratch) if dry else out_dir, run_id=run_id,
             n_seeds=n_seeds, negatives_path=negatives_path, outsider_root=outsider_root,
-            dry=dry, why=why, **runner_options,
+            dry=dry, why=why, resume=resume, progress_dir=progress_dir, **runner_options,
         )  # fmt: skip
 
 
@@ -96,12 +100,21 @@ def _test_stores_only(factory: Callable[..., Store], llm: LLM | None) -> Callabl
     return make
 
 
+def _namespaced(factory: Callable[..., Store]) -> Callable[..., Store]:
+    def make(*key: Any) -> Store:
+        store = factory(*key)
+        namespace(store)  # refuses a live store without one, before its first call
+        return store
+
+    return make
+
+
 def _run(
     store_factory: Callable[[str], Store], *, seed: int, quick: bool,
     conditions: Sequence[str] | None, max_sessions: int | None, llm: LLM | None, tagger: Any,
     scripts_dir: str | Path, gold_dir: str | Path, out_dir: Path, run_id: str | None,
     n_seeds: int, negatives_path: str | Path, outsider_root: str | Path | None, dry: bool,
-    why: str, **runner_options: Any,
+    why: str, resume: bool, progress_dir: Path | None, **runner_options: Any,
 ) -> list[Row]:  # fmt: skip
     conditions = list(conditions or (("shared_on",) if quick else ALL))
     simulated = [c for c in conditions if c in CONDITIONS]
@@ -112,9 +125,10 @@ def _run(
     tagger = tagger or get_tagger()
     tagger.tag_many(["warm-up"])
     load_ms = (time.perf_counter() - start) * 1000
+    model = None if llm is None else f"{llm.provider}:{getattr(llm, 'model', '')}"
     write_manifest(
         out_dir, run_id, gold_dir, seed=seed, conditions=conditions, decoys=decoys, rounds=rounds,
-        quick=quick, model=None if llm is None else f"{llm.provider}:{getattr(llm, 'model', '')}",
+        quick=quick, model=model,
         dry_run=dry, tagger_meta=getattr(tagger, "meta", None),
     )  # fmt: skip
     meter = None if llm is None else lambda: llm.input_tokens + llm.output_tokens
@@ -137,15 +151,20 @@ def _run(
     on_store: CountingStore | None = None
     for condition in simulated:
         store = CountingStore(store_factory(condition), meter)
-        if store.list_conversations() or store.list_assignments():
+        filled = bool(store.list_conversations() or store.list_assignments())
+        if filled and not resume:
             raise RuntimeError(
                 f"{condition}: the store is not empty; give each condition and seed its own "
                 "empty datapack (docs/evaluation.md section 9)"
             )
+        cell = Cell(
+            store, progress_dir or out_dir, condition, seed, resume=resume, filled=filled,
+            rounds=rounds, decoys=decoys, quick=quick, model=model,
+        )  # fmt: skip
         ensure_genuine_model(store, tagger, negatives_path)
         sharing, strategy = CONDITIONS[condition]
         print(f"condition={condition} rounds={rounds} decoys={decoys} llm={mode}", flush=True)
-        with store.purpose("learn"):
+        with store.purpose("learn"), cell.rounds():
             summaries = run_rounds(
                 store, rounds=rounds, seed=seed, decoys=decoys, families=families,
                 sharing_enabled=sharing, strategy=strategy, llm=llm, scripts_dir=scripts_dir,
@@ -168,17 +187,23 @@ def _run(
             mine += baseline_rows(store, tagger, llm, items, run_id, seed, hits[condition],
                                   out_dir / "model_calls_simulated.jsonl", answers)  # fmt: skip
             replay.save_answers(out_dir, condition, seed, answers)
+        if resume:  # a smaller run of this cell (a pilot) is replaced, not kept beside it
+            for old in out_dir.glob(f"seed_{condition}_s{seed}_n*.json"):
+                old.unlink()
         groups = coverage_groups(store.list_conversations(), CONDITIONS[condition][0])
         seeds.save(out_dir, condition, seed, rounds * decoys, mine, by_round, sorted(ids),
                    groups, prompt_versions())  # fmt: skip
         record(store, mine, dry)
+        store.flush()  # the rows' memory adds belong to this cell in the ledger
         rows += mine
+        cell.save(complete=True)
         print(f"{condition}: {store.summary()}")
 
     # The other side of a comparison may come from an earlier invocation on another datapack.
     if simulated:
         diff = seeds.differences(out_dir, seed, run_id, rounds * decoys)
         record(store, diff, dry)
+        store.flush()
         rows += diff
 
     other: CountingStore | None = on_store
@@ -203,8 +228,7 @@ def _run(
             if extra:
                 runs = log_test_run(
                     out_dir, run_id, gold_dir, why, tables=tables_filled(extra),
-                    tagger_meta=getattr(tagger, "meta", None),
-                    model=None if llm is None else f"{llm.provider}:{getattr(llm, 'model', '')}",
+                    tagger_meta=getattr(tagger, "meta", None), model=model,
                 )  # fmt: skip
                 extra.append(make_row(run_id, seed, "gold;test split", "test_split_runs", runs,
                                       runs, source="real"))  # fmt: skip
@@ -278,6 +302,7 @@ def _aggregate(conditions: Sequence[str], seed_list: Sequence[int]) -> None:
     computed += seeds.aggregate(OUT_DIR, conditions, seed_list, run_id)
     if computed:  # the per-seed rows were stored by their own runs
         store = get_store()
+        namespace(store)
         record(CountingStore(store), computed, dry=False)
         store.flush()
     emit([*seeds.saved_rows(OUT_DIR, conditions, seed_list), *computed], OUT_DIR)
@@ -297,6 +322,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--recompute", action="store_true", help="rebuild every row from saved material"
     )
+    parser.add_argument("--resume", action="store_true", help="continue a cell that stopped midway")
     parser.add_argument("--conditions", nargs="+", choices=ALL)
     parser.add_argument("--max-sessions", type=int, help="cap on the total session budget")
     parser.add_argument("--why", default="benchmark run", help="noted in the test-run log")
@@ -350,6 +376,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         max_sessions=args.max_sessions,
         llm=llm,
         why=args.why,
+        resume=args.resume,
     )
 
 

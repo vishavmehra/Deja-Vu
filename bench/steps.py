@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import io
+import sys
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from agents.checker import GENUINE_CLASS
 from bench import report
@@ -24,6 +27,34 @@ _TABLES = {
     "detection_rate": "R3",
     "context_tokens_per_lookup": "S2",
 }
+
+
+class _Labelled(io.TextIOBase):
+    """Puts the dry-run label in front of every line that does not carry it yet."""
+
+    def __init__(self, out: TextIO) -> None:
+        self.out, self.at_start = out, True
+
+    def write(self, text: str) -> int:
+        for line in text.splitlines(keepends=True):
+            if self.at_start and not line.startswith(f"[{LABEL}]"):
+                self.out.write(f"[{LABEL}] ")
+            self.out.write(line)
+            self.at_start = line.endswith("\n")
+        return len(text)
+
+    def flush(self) -> None:
+        self.out.flush()
+
+
+@contextmanager
+def labelled(dry: bool) -> Iterator[None]:
+    """In a dry run, everything printed says so (the runner's lines too)."""
+    if not dry:
+        yield
+        return
+    with redirect_stdout(_Labelled(sys.stdout)):
+        yield
 
 
 def budget(quick: bool, max_sessions: int | None, n_seeds: int = 1) -> tuple[int, int]:

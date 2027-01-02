@@ -40,10 +40,30 @@ class CountingStore:
         self.calls_by_round: dict[int, int] = {}  # cumulative Meko calls, at each round's end
         self.tokens_by_round: dict[int, int] = {}  # cumulative, at the end of each round
         self.calls: Counter[str] = Counter()  # store methods used, not Meko calls
-        self.turns_saved = 0
+        self.turns_saved = 0  # chat messages, not metered turns: a saved chat is one turn
+        self._start_metered = self._metered_turns() or 0
         self.round = 0
         self._assigned = False
         self.promoted_round: dict[str, int] = {}
+        self.watch: Callable[[], None] | None = None  # told after every call, failed ones too
+
+    def carry(
+        self, round_: int, promoted: dict[str, int], calls_by_round: dict, tokens_by_round: dict,
+        calls: int, tokens: int, metered: int = 0,
+    ) -> None:  # fmt: skip
+        """Take up where an interrupted run of the same cell stopped (JSON keys are text)."""
+        self.round = round_
+        self.promoted_round = dict(promoted)
+        self.calls_by_round = {int(k): v for k, v in calls_by_round.items()}
+        self.tokens_by_round = {int(k): v for k, v in tokens_by_round.items()}
+        if calls:
+            self._start_calls = (self._start_calls or 0) - calls
+        self._start -= tokens
+        self._start_metered -= metered
+
+    def tokens(self) -> int:
+        """Language model tokens of this cell so far."""
+        return self.meter() - self._start if self.meter else 0
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self.inner, name)
@@ -64,11 +84,15 @@ class CountingStore:
                 self.round, self._assigned = new, True
             elif name == "save_conversation":
                 self.turns_saved += len(args[0].turns)
-            result = target(*args, **kwargs)
-            if name == "promote":
-                for obs_id in result:
-                    self.promoted_round.setdefault(obs_id, self.round)
-            return result
+            try:
+                result = target(*args, **kwargs)
+                if name == "promote":
+                    for obs_id in result:
+                        self.promoted_round.setdefault(obs_id, self.round)
+                return result
+            finally:
+                if self.watch and name != "call_counts":
+                    self.watch()
 
         return call
 
@@ -82,6 +106,11 @@ class CountingStore:
         counts = self.inner.call_counts()
         return sum(counts.values()) if counts else None
 
+    def _metered_turns(self) -> int | None:
+        """Metered turns on the store's call counter; None if it does not say which those are."""
+        name = getattr(self.inner, "metered_calls", {}).get("turns")
+        return None if name is None else self.inner.call_counts().get(name, 0)
+
     def close_round(self) -> None:
         """Note the tokens and Meko calls up to now against the round that is ending."""
         if self.meter:
@@ -92,8 +121,10 @@ class CountingStore:
     def summary(self) -> str:
         total = self._remote_calls()
         meko = "not counted" if total is None else total - (self._start_calls or 0)
+        turns = self._metered_turns()
+        metered = "not counted" if turns is None else turns - self._start_metered
         parts = " ".join(f"{k}={v}" for k, v in sorted(self.calls.items()))
         return (
             f"store calls: total={sum(self.calls.values())} meko_calls={meko} "
-            f"conversation_turns={self.turns_saved} ({parts})"
+            f"chat_messages={self.turns_saved} metered_turns={metered} ({parts})"
         )

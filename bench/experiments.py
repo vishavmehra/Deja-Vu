@@ -1,6 +1,6 @@
 """Simulated experiments: the shared-memory ablation and the coverage curves.
 
-One condition is one run of the learning loop on its own empty store. Everything reported
+One condition is one run of the learning loop on an empty run namespace. Everything reported
 per round is rebuilt afterwards from one read of that store, so measuring never changes
 what is measured. Models follow evaluation.md section 9: shared-on reads corroborated
 counts; shared-off gives each decoy its own model and averages the metric over decoys.
@@ -74,7 +74,7 @@ def _coverage_rows(
     run_id: str, seed: int, condition: str, tag: str,
     groups: Sequence[Sequence[Session]], truth: set,
 ) -> list[Row]:  # fmt: skip
-    """Estimated missing mass, the unseen share of the truth graph, and their difference.
+    """Estimated missing mass and the unseen share of the truth graph.
 
     With several groups (isolated decoys) each figure is the mean over groups.
     """
@@ -93,12 +93,7 @@ def _coverage_rows(
     base = (run_id, seed, condition)
     rows = [make_row(*base, f"missing_mass@{tag}", mean(estimates), n, mean(lows), mean(highs))]
     if truth:
-        true_share = mean(unseen)
-        rows += [
-            make_row(*base, f"true_unseen_share@{tag}", true_share, len(truth)),
-            make_row(*base, f"missing_mass_error@{tag}", mean(estimates) - true_share, n,
-                     mean(lows) - true_share, mean(highs) - true_share),
-        ]  # fmt: skip
+        rows.append(make_row(*base, f"true_unseen_share@{tag}", mean(unseen), len(truth)))
     return rows
 
 

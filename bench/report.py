@@ -10,7 +10,7 @@ from bench.readme_tables import readme_tables
 
 SIMULATED_LABEL = "simulated, self-authored scripts"
 CALIB_LABEL = "real gold calib split, for tuning only, not a result"
-_TRUTH_METRICS = ("true_unseen_share", "missing_mass_error", "missing_mass")
+_TRUTH_METRICS = ("true_unseen_share", "missing_mass")
 _COLOURS = ("#1b6ca8", "#c2410c", "#15803d", "#7e22ce")
 _W, _H, _PAD = 640, 360, 50
 

@@ -120,6 +120,21 @@ def test_inverse_propensity_weights_applied():
     assert missing_mass(obs, random.Random(7))[0] == pytest.approx(10 / 14)
 
 
+def test_transition_counts_once_per_chat():
+    # Chat s1 loops on "a" three times; chat s2 has "a" and "b" once each.
+    # Kept sightings (equal weights): (a,s1), (a,s2), (b,s2). "a" is in 2 chats, not 4 times;
+    # "b" is the only singleton: 1/3. Counting occurrences would give 1/5.
+    obs = [Sighting("a", "s1", 0.5)] * 3 + [Sighting("a", "s2", 0.5), Sighting("b", "s2", 0.5)]
+    assert missing_mass(obs, random.Random(7))[0] == pytest.approx(1 / 3)
+
+
+def test_loop_inside_one_chat_is_still_a_singleton():
+    # "a" three times in s1 only, "b" once in s2: both are seen in one chat, so 2/2.
+    # Counting occurrences would give 1/4.
+    obs = [Sighting("a", "s1", 0.5)] * 3 + [Sighting("b", "s2", 0.5)]
+    assert missing_mass(obs, random.Random(7))[0] == 1.0
+
+
 @pytest.mark.parametrize("propensity", [0.0, -0.1, 1.5])
 def test_bad_propensity_rejected(propensity):
     with pytest.raises(ValueError):
